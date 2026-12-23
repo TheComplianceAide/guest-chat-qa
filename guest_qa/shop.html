@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Guest Chat QA • Local support check</title><link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f6;font:17px -apple-system,BlinkMacSystemFont,Arial,sans-serif;color:#142b35}
+header,main{max-width:1100px;margin:auto}header{height:90px;display:flex;align-items:center;gap:14px;font-size:23px;font-weight:700;letter-spacing:-.6px}
+header svg{width:34px;height:34px}header span{font-size:16px;font-weight:500;color:#60727c;border-left:1px solid #bfcbd0;padding-left:16px;letter-spacing:0}
+header small{margin-left:auto;font:14px monospace;color:#34505b}h1{font-size:36px;margin:7px 0 24px;letter-spacing:-1.1px;font-weight:650}
+.grid{display:grid;grid-template-columns:1.88fr 1fr;gap:24px}
+section,aside{background:white;border:1px solid #d8e1e4;border-radius:18px;box-shadow:0 5px 16px #17405306}
+section{display:flex;flex-direction:column;min-height:490px}
+.title{display:flex;align-items:center;gap:12px;border-bottom:1px solid #e5eaed;padding:19px 25px;font-weight:600}
+.icon{width:12px;height:12px;background:#188573;border-radius:50%;box-shadow:0 0 0 4px #e3f5ef}
+.tag{font-size:14px;background:#edf3f5;color:#335766;padding:6px 11px;border-radius:14px;margin-left:auto}
+#chat{padding:19px 23px;display:flex;flex-direction:column;gap:13px;flex:1}
+.bubble{padding:13px 17px;line-height:1.44;border-radius:15px 15px 15px 4px;max-width:92%;align-self:flex-start;background:#eff4f6}
+.bubble.user{background:#164d65;color:white;align-self:flex-end;border-radius:15px 15px 4px 15px}
+form{display:flex;margin:4px 23px 22px;border:1px solid #b5c7cf;border-radius:12px;padding:7px;gap:8px}
+input{font:inherit;border:0;flex:1;min-width:0;padding:0 9px;color:#142b35;outline:none}
+form:focus-within{box-shadow:0 0 0 2px #2b8166}
+button{color:white;background:#164d65;padding:10px 20px;font:inherit;font-weight:600;border-radius:8px;border:0}
+button:disabled{background:#8399a2} aside{padding:25px 26px;display:flex;flex-direction:column}
+h2{font-size:21px;margin:0 0 10px;letter-spacing:-.35px}ul{margin:3px 0 18px;padding:0;list-style:none}
+li{display:flex;align-items:center;gap:12px;border-bottom:1px solid #e8edef;padding:16px 0;font-size:16px;color:#526974;line-height:1.35}
+li:before{content:'·';display:grid;place-items:center;flex:0 0 24px;height:24px;border-radius:50%;background:#edf2f4;color:#7a939d;font-weight:700}
+li.ok{color:#173b37}li.ok:before{content:'✓';background:#dcf4eb;color:#096847}
+#state{border-radius:12px;padding:17px;margin-top:auto;background:#eff4f6;font-size:18px;font-weight:600}
+#state.ok{background:#e0f4ea;color:#106246}#state.bad{background:#ffeddb;color:#83410b}
+footer{display:flex;justify-content:space-between;font-size:14px;color:#566e79;margin-top:18px}
+</style></head><body>
+<header><svg viewBox="0 0 36 36"><path fill="#164d65" d="M2 11a8 8 0 0 1 8-8h16a8 8 0 0 1 8 8v10a8 8 0 0 1-8 8H14L5 35v-8a8 8 0 0 1-3-6z"/><path d="M11 16l5 5 10-10" stroke="white" fill="none" stroke-width="3" stroke-linecap="round"/></svg>Guest Chat QA<span>Local verification</span><small>127.0.0.1 &nbsp; / &nbsp; Chromium</small></header>
+<main><h1>Can a guest get a relevant answer?</h1>
+<div class="grid"><section>
+<div class="title"><i class="icon"></i>Seabrook Supply <span class="tag">Guest session</span></div>
+<div id="chat" class="chat-messages" role="log" aria-label="Chat messages"><div class="bubble" data-kind="welcome">Hi! I can help with returns and shipping.</div></div>
+<form><input type="text" placeholder="Ask a question" aria-label="Message" autocomplete="off" required><button aria-label="Send message">Send</button></form>
+</section><aside><h2>Verification checks</h2>
+<ul><li id="clean">Clean browser session</li><li id="widget">Chat interface detected</li><li id="returns">Return window matches policy</li><li id="express">Express delivery matches policy</li><li id="guest">No sign-in or registration</li></ul>
+<div id="state">Starting local test</div></aside></div>
+<footer><span>Fictional store &nbsp; / &nbsp; Local support chat</span><span id="model">Model running locally</span></footer></main>
+<script>
+const input=document.querySelector("input"),form=document.querySelector("form"),send=document.querySelector("button");
+let turn=0;
+function say(text,kind,n){
+ const el=document.createElement("div");el.className="bubble "+kind;el.textContent=text;el.dataset.kind=kind;el.dataset.turn=n;document.querySelector("#chat").append(el);return el
+}
+form.onsubmit=async e=>{
+ e.preventDefault();if(send.disabled)return;
+ const question=input.value.trim();if(!question)return;
+ const n=++turn;input.value="";send.disabled=true;say(question,"user",n);const pending=say("Thinking…","pending",n);
+ try{
+  const r=await fetch(location.pathname+"/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({question,turn:n})});
+  const d=await r.json();pending.remove();
+  if(d.kind==="signup")say("Create an account to continue.","signup",n);
+  else if(r.ok && d.kind==="answer" && d.turn===n && d.reply)say(d.reply,"assistant",n);
+  else if(!r.ok)say("Service unavailable.","error",n)
+ }catch{pending.remove();say("Service unavailable.","error",n)}
+ finally{send.disabled=false}
+};
+</script></body></html>
