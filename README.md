@@ -2,6 +2,12 @@
 
 Guest Chat QA uses Playwright to test whether a signed-out visitor can ask a question and get a relevant answer. It records what appeared in Chromium so you can distinguish a completed exchange from a login prompt, a verification challenge or a service error.
 
+## Chatbot directory
+
+[Browse 3,303 listings](data/All-listings.csv) · [Download the CSV](https://raw.githubusercontent.com/TheComplianceAide/guest-chat-qa/main/data/All-listings.csv) · [Sources and attribution](data/README.md)
+
+The snapshot includes 2,728 Hugging Face Spaces and 575 vendor websites. Guest access is untested in this directory. The separate browser comparison covers ten named products.
+
 ## Get started
 
 Use Python 3.12. These commands install the dependencies and run the local tests on macOS or Linux.
