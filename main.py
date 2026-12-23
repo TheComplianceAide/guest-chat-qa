@@ -314,6 +314,11 @@ def main():
     sample.add_argument("--visible", action="store_true",
                         help="Use the regular Chromium window for the guest UI comparison")
 
+    serve = subparsers.add_parser(
+        "serve", help="Run the live off-the-land LLM chat UI on this machine"
+    )
+    serve.add_argument("--port", type=int, default=8618, help="Port (default: 8618)")
+
     # discover command
     discover_parser = subparsers.add_parser(
         "discover", help="Run continuous chatbot discovery"
@@ -403,6 +408,10 @@ def main():
     elif args.command == "compare-ten":
         from guest_qa.sample import command
         sys.exit(asyncio.run(command(args)))
+    elif args.command == "serve":
+        import uvicorn
+        from llm_live.server import app
+        uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")
     elif args.command == "discover":
         asyncio.run(cmd_discover(args))
     elif args.command == "search":

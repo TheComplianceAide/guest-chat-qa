@@ -65,3 +65,6 @@ htmlcov/
 storage-state*.json
 *.pem
 *.key
+llm-live-runs/
+llm_live/pool.json
+.venv/

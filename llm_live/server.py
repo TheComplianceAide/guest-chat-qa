@@ -1,0 +1,306 @@
+"""Local server for the live off-the-land LLM chat UI."""
+
+import asyncio
+import time
+from urllib.parse import urlsplit
+import uuid
+
+from fastapi.responses import StreamingResponse
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from crawler import Crawler
+from database import Database
+from detector import Detector
+from searcher import Searcher
+
+from .hf_pool import fetch_spaces
+from .relay import RelayManager
+from .openai_compat import (
+    CompletionRequest,
+    chunk_payload,
+    completion_payload,
+    sse,
+    transcript,
+)
+
+STATIC = Path(__file__).parent / "static"
+RUNS = Path("llm-live-runs")
+POOL = Path("llm_live/pool.json")
+DISCOVER_URL_LIMIT = 8
+
+app = FastAPI(title="Guest Chat Live")
+relay = RelayManager(RUNS, POOL)
+_discover_lock = asyncio.Lock()
+_pool_task = None
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    session_id: str = Field(min_length=6, max_length=64)
+    mode: str = Field(default="route", pattern="^(route|fanout)$")
+    n: int = Field(default=10, ge=1, le=50)
+
+
+class DiscoverRequest(BaseModel):
+    max_urls: int = Field(default=DISCOVER_URL_LIMIT, ge=1, le=25)
+
+
+async def build_pool():
+    """Merge curated sites, HF Spaces demos and previously discovered bots."""
+    before = len(relay.pool.specs)
+    for name, url in await fetch_spaces():
+        relay.pool.add(name, url, quality=10)
+    db = Database()
+    for bot in db.get_all_chatbots()[:300]:
+        relay.pool.add(bot.name or bot.url, bot.url, quality=5)
+    if len(relay.pool.specs) != before:
+        relay.pool.save()
+
+
+@app.on_event("startup")
+async def start_relay():
+    await relay.start()
+    global _pool_task
+    _pool_task = asyncio.create_task(build_pool())
+    asyncio.create_task(gardener())
+
+
+@app.on_event("shutdown")
+async def stop_relay():
+    if _pool_task:
+        _pool_task.cancel()
+    await relay.stop()
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/api/pool")
+def pool():
+    return {
+        "total": len(relay.pool.specs),
+        "healthy": len(relay.pool.ordered()),
+    }
+
+
+class ProbeRequest(BaseModel):
+    count: int = Field(default=6, ge=1, le=25)
+
+
+@app.post("/api/probe")
+async def probe_now(request: ProbeRequest):
+    candidates = relay.pool.ordered()[: request.count]
+    probed = ok = 0
+    for spec in candidates:
+        try:
+            if await relay.probe(spec):
+                ok += 1
+            probed += 1
+        except Exception:
+            probed += 1
+    relay.pool.save()
+    return {"probed": probed, "ok": ok, "pool": len(relay.pool.specs)}
+
+
+@app.get("/api/endpoints")
+def endpoints():
+    rows = []
+    for spec in relay.pool.specs:
+        host = urlsplit(spec.url).netloc
+        state = relay.pool.health.get(host, {})
+        rows.append(
+            {
+                "name": spec.name,
+                "url": spec.url,
+                "quality": spec.quality,
+                "last_live_at": state.get("last_live_at"),
+                "last_status": state.get("last_status"),
+                "latency": state.get("latency"),
+                "fail_count": state.get("fail_count", 0),
+                "cooling": state.get("cooldown_until", 0) > time.monotonic(),
+            }
+        )
+    rows.sort(key=lambda r: (r["cooling"], -r["quality"]))
+    return {"endpoints": rows[:200], "total": len(rows)}
+
+
+async def probe_loop():
+    """Keep endpoint freshness data current with cheap pings."""
+    while True:
+        try:
+            await asyncio.sleep(1200)
+            candidates = [
+                s
+                for s in relay.pool.ordered()
+                if not relay.pool.health.get(urlsplit(s.url).netloc, {}).get(
+                    "last_live_at"
+                )
+            ][:6]
+            for spec in candidates:
+                try:
+                    await relay.probe(spec)
+                except Exception:
+                    pass
+            relay.pool.save()
+        except asyncio.CancelledError:
+            return
+
+
+GROW_EVERY = 12      # gardener cycles (~1 hour)
+HF_EVERY = 72       # gardener cycles (~6 hours)
+PRUNE_FAILS = 5
+
+
+async def gardener():
+    """Self-healing, self-building seed maintenance in the background."""
+    cycle = 0
+    while True:
+        cycle += 1
+        try:
+            # Heal: probe the least-recently-verified endpoints.
+            candidates = [
+                s
+                for s in relay.pool.ordered()
+                if not relay.pool.health.get(urlsplit(s.url).netloc, {}).get(
+                    "last_live_at"
+                )
+            ]
+            if not candidates:
+                oldest = sorted(
+                    relay.pool.specs,
+                    key=lambda s: relay.pool.health.get(
+                        urlsplit(s.url).netloc, {}
+                    ).get("last_live_at", ""),
+                )
+                candidates = oldest
+            for spec in candidates[:6]:
+                try:
+                    await relay.probe(spec)
+                except Exception:
+                    pass
+            relay.pool.save()
+
+            # Prune: drop endpoints that never came back.
+            before = len(relay.pool.specs)
+            relay.pool.specs = [
+                s for s in relay.pool.specs
+                if relay.pool.health.get(urlsplit(s.url).netloc, {}).get(
+                    "fail_count", 0
+                ) < PRUNE_FAILS
+                or s.quality >= 50
+            ]
+            if len(relay.pool.specs) != before:
+                relay.pool.save()
+
+            # Build: discovery round about once an hour.
+            if cycle % GROW_EVERY == 0 and not _discover_lock.locked():
+                try:
+                    await discover(DiscoverRequest(max_urls=8))
+                except Exception:
+                    pass
+
+            # Refresh the Hugging Face catalog about every six hours.
+            if cycle % HF_EVERY == 0:
+                try:
+                    for name, url in await fetch_spaces():
+                        relay.pool.add(name, url, quality=10)
+                    relay.pool.save()
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            pass
+        await asyncio.sleep(300)
+
+
+@app.post("/api/chat")
+async def chat(request: ChatRequest):
+    started = time.monotonic()
+    if request.mode == "fanout":
+        result = await relay.chat_fanout(
+            request.session_id, request.message, size=request.n
+        )
+    else:
+        result = await relay.chat_auto(request.session_id, request.message)
+    result["seconds"] = round(time.monotonic() - started, 1)
+    return result
+
+
+@app.post("/api/discover")
+async def discover(request: DiscoverRequest):
+    """One bounded discovery round: search, crawl, detect, merge into the pool."""
+    if _discover_lock.locked():
+        raise HTTPException(409, "A discovery round is already running")
+    async with _discover_lock:
+        db = Database()
+        searcher = Searcher(db)
+        detector = Detector(db)
+        found, checked = [], 0
+        async with Crawler(headless=True) as crawler:
+            results = await searcher.search_for_chatbots(
+                max_results_per_query=10, skip_known=True
+            )
+            for result in results[: request.max_urls]:
+                checked += 1
+                crawl = await crawler.crawl(result.url)
+                if crawl.error:
+                    db.add_scanned_url(result.url, "error", crawl.error)
+                    continue
+                detection = detector.detect(crawl)
+                if detection.is_chatbot:
+                    detector.save_detection(detection)
+                    name = detection.page_title or result.url
+                    if relay.pool.add(name, crawl.final_url, quality=20):
+                        found.append({"name": name, "url": crawl.final_url})
+                else:
+                    db.add_scanned_url(crawl.final_url, "none")
+        relay.pool.save()
+        return {"checked": checked, "found": found, "pool": len(relay.pool.specs)}
+
+
+@app.get("/v1/models")
+def v1_models():
+    return {
+        "object": "list",
+        "data": [
+            {"id": "guest-auto", "object": "model", "owned_by": "guest-relay"},
+            {"id": "guest-fanout", "object": "model", "owned_by": "guest-relay"},
+        ],
+    }
+
+
+@app.post("/v1/chat/completions")
+async def v1_chat(request: CompletionRequest):
+    prompt = transcript(request.messages)
+    if not prompt:
+        raise HTTPException(400, "messages must not be empty")
+    session_id = "api-" + request.model
+    started = time.monotonic()
+    if request.model == "guest-fanout":
+        result = await relay.chat_fanout(session_id, prompt, size=request.fanout)
+    else:
+        result = await relay.chat_auto(session_id, prompt)
+    seconds = round(time.monotonic() - started, 1)
+    if result.get("status") != "ok":
+        raise HTTPException(502, detail={"status": result.get("status"),
+                                         "attempts": result.get("attempts", [])})
+    if request.stream:
+        async def gen():
+            words = result["reply"].split(" ")
+            for i in range(0, len(words), 3):
+                yield sse(chunk_payload(request.model, " ".join(words[i:i+3]) + " "))
+            yield sse(chunk_payload(request.model, "", finish="stop"))
+            yield "data: [DONE]\n\n"
+        return StreamingResponse(gen(), media_type="text/event-stream")
+    return completion_payload(request.model, result["reply"], seconds, result["site"])
+
+
+app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

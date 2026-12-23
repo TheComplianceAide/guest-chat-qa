@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guest Chat Live - Endpoints</title>
+<link rel="stylesheet" href="style.css">
+<style>
+.wrap { max-width: 900px; margin: 0 auto; padding: 24px 20px 60px; }
+h1 { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
+.row { display: flex; gap: 10px; align-items: center; margin: 14px 0; flex-wrap: wrap; }
+.stats { color: var(--muted); font-size: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+td a { color: var(--text); }
+.ok { color: var(--accent); }
+.bad { color: var(--warn); }
+.cool { color: var(--muted); }
+.btn { border: 1px solid var(--line); background: none; color: var(--text); font: inherit; font-size: 12px; padding: 7px 12px; border-radius: 6px; cursor: pointer; }
+.btn:hover { border-color: var(--accent); }
+.btn:disabled { opacity: .5; cursor: wait; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Guest Chat Live - endpoint settings</h1>
+  <div class="row">
+    <span class="stats" id="stats"></span>
+    <span style="flex:1"></span>
+    <button class="btn" id="probe">Probe now</button>
+    <button class="btn" id="discover">Discover sites</button>
+    <button class="btn" id="refresh">Refresh</button>
+  </div>
+  <table>
+    <thead><tr><th>Endpoint</th><th>Host</th><th>Status</th><th>Last live</th><th>Latency</th><th>Fails</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+async function load() {
+  const [ep, pool] = await Promise.all([
+    fetch("/api/endpoints").then(r => r.json()),
+    fetch("/api/pool").then(r => r.json())
+  ]);
+  $("stats").textContent = `${pool.total} endpoints / ${pool.healthy} ready`;
+  const rows = $("rows");
+  rows.textContent = "";
+  for (const e of ep.endpoints) {
+    const tr = document.createElement("tr");
+    const cls = e.last_status === "ok" ? "ok" : e.last_status ? "bad" : "";
+    tr.innerHTML = `
+      <td>${e.name}</td>
+      <td><a href="${e.url}" target="_blank">${new URL(e.url).hostname}</a></td>
+      <td class="${cls}">${e.last_status || "untested"}</td>
+      <td>${e.last_live_at ? e.last_live_at.replace("T", " ").slice(0, 19) : "-"}</td>
+      <td>${e.latency ? e.latency + "s" : "-"}</td>
+      <td>${e.fail_count}${e.cooling ? " (cooling)" : ""}</td>`;
+    rows.append(tr);
+  }
+}
+async function post(path, body) {
+  const res = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+  return res.json();
+}
+$("refresh").onclick = load;
+$("probe").onclick = async (e) => {
+  e.target.disabled = true; e.target.textContent = "Probing...";
+  try { const r = await post("/api/probe", {count: 6}); e.target.textContent = `Probed ${r.probed} (${r.ok} ok)`; }
+  catch (err) { e.target.textContent = "Probe failed"; }
+  await load(); e.target.disabled = false; setTimeout(() => e.target.textContent = "Probe now", 2500);
+};
+$("discover").onclick = async (e) => {
+  e.target.disabled = true; e.target.textContent = "Discovering...";
+  try { const r = await post("/api/discover", {max_urls: 8}); e.target.textContent = `+${r.found.length} sites (pool ${r.pool})`; }
+  catch (err) { e.target.textContent = err.message; }
+  await load(); e.target.disabled = false; setTimeout(() => e.target.textContent = "Discover sites", 2500);
+};
+load();
+</script>
+</body>
+</html>

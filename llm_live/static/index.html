@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guest Chat Live</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="chat">
+  <header class="chat-head">
+    <h1>Guest Chat Live</h1>
+    <span id="pool" class="pool"></span>
+    <a class="pool" href="/admin.html">endpoints</a>
+  </header>
+  <div id="transcript" class="transcript">
+    <div class="empty">Ask anything. The harness routes your message through public guest LLM chats until one gives a real answer. No accounts, no API keys.</div>
+  </div>
+  <form id="composer">
+    <textarea id="message" rows="1" placeholder="Ask anything" autocomplete="off"></textarea>
+    <div class="mode" role="group" aria-label="Routing mode">
+      <button type="button" id="mode-route" class="active" title="Try sites one at a time until one answers">Route</button>
+      <button type="button" id="mode-fanout" title="Ask several endpoints in parallel and pick the best answer">Ask N</button>
+    </div>
+    <label class="fanout-n" title="How many endpoints to ask in parallel">
+      <input type="range" id="fanout-n" min="1" max="50" value="10">
+      <span id="fanout-n-label">10</span>
+    </label>
+    <button id="send" type="submit" aria-label="Send">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+    </button>
+  </form>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

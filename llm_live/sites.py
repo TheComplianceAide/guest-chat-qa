@@ -1,0 +1,50 @@
+"""Curated seed pool of public guest LLM chats, ordered by reply quality."""
+
+CURATED = [
+    ("Duck.ai", "https://duck.ai/"),
+    ("Google Gemini", "https://gemini.google.com"),
+    ("Perplexity", "https://www.perplexity.ai"),
+    ("ChatGPT", "https://chatgpt.com/"),
+    ("KoalaChat", "https://koala.sh/chat"),
+    ("Qwen Chat", "https://chat.qwen.ai/"),
+    ("Mistral Le Chat", "https://chat.mistral.ai"),
+    ("LMArena", "https://lmarena.ai"),
+    ("OpenRouter Chat", "https://openrouter.ai/chat"),
+    ("NanoGPT", "https://nano-gpt.com"),
+    ("Proton Lumo", "https://lumo.proton.me"),
+    ("Tinfoil", "https://www.tinfoil.chat"),
+    ("Z.ai GLM", "https://chat.z.ai"),
+    ("Kimi", "https://www.kimi.com"),
+    ("DeepSeek", "https://chat.deepseek.com"),
+    ("Poe", "https://poe.com"),
+    ("Claude", "https://claude.ai"),
+    ("Copilot", "https://copilot.microsoft.com"),
+    ("Phind", "https://www.phind.com"),
+    ("iAsk", "https://iask.ai"),
+    ("You.com", "https://you.com"),
+    ("Andi", "https://andisearch.com"),
+    ("Felo", "https://felo.ai"),
+    ("Genspark", "https://www.genspark.ai"),
+    ("DeepAI", "https://deepai.org/chat"),
+    ("Pollinations", "https://pollinations.ai"),
+    ("Pi", "https://pi.ai"),
+    ("Meta AI", "https://www.meta.ai"),
+    ("ChatGLM", "https://chatglm.cn"),
+    ("Doubao", "https://www.doubao.com/chat"),
+    ("Komo", "https://komo.ai"),
+]
+
+# Hostname prefixes the relay knows how to drive with tuned selectors
+# (from guest_qa.sample). Everything else uses the generic driver.
+KNOWN_HOSTS = {
+    "chatgpt.com": "ChatGPT",
+    "chat.openai.com": "ChatGPT",
+    "gemini.google.com": "Google Gemini",
+    "www.perplexity.ai": "Perplexity",
+    "duck.ai": "Duck.ai",
+    "koala.sh": "KoalaChat",
+    "chat.qwen.ai": "Qwen Chat",
+    "claude.ai": "Claude",
+    "poe.com": "Poe",
+    "copilot.microsoft.com": "Microsoft Copilot",
+}

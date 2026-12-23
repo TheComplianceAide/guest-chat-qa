@@ -1,62 +1,131 @@
-# Guest Chat QA
+<div align="center">
 
-Guest Chat QA uses Playwright to test whether a signed-out visitor can ask a question and get a relevant answer. It records what appeared in Chromium so you can distinguish a completed exchange from a login prompt, a verification challenge or a service error.
+# Guest Chat Live
+
+**An always-on relay of anonymous, sign-up-free LLM chats - served as a local OpenAI-compatible API.**
+
+No accounts. No API keys. The harness drives each site's own signed-out guest chat in a real browser, filters replies with a local open-source judge, and heals its pool of 400+ endpoints in the background.
+
+![architecture](docs/architecture.svg)
+
+</div>
 
 ## Chatbot directory
 
 [Browse 3,303 listings](data/All-listings.csv) · [Download the CSV](https://raw.githubusercontent.com/TheComplianceAide/guest-chat-qa/main/data/All-listings.csv) · [Sources and attribution](data/README.md)
 
-The snapshot includes 2,728 Hugging Face Spaces and 575 vendor websites. Guest access is untested in this directory. The separate browser comparison covers ten named products.
+The snapshot includes 2,728 Hugging Face Spaces and 575 vendor websites. This same CSV seeds the live relay's endpoint pool.
 
-## Get started
+## How it works
 
-Use Python 3.12. These commands install the dependencies and run the local tests on macOS or Linux.
+1. **Seed pool** - a curated list of guest-accessible chats plus hundreds of public Hugging Face Spaces demos, merged into one pool of endpoints.
+2. **Router** - every request walks the pool by health score. Sites behind sign-in walls, bot checks or outages are skipped automatically and cool down.
+3. **Signed-out browser** - a fresh Chromium context types your message into the site's own composer and scrapes the reply. Nothing is logged in, nothing is stored.
+4. **Classifier gate** - a heuristic gate, and optionally a local Qwen 0.5B judge (llama.cpp), rejects gate pages, error text and echoes, and ranks fan-out answers to pick the best one.
+5. **Gardener** - a background loop probes stale endpoints, prunes dead ones, runs discovery rounds, and refreshes the catalog. The pool heals and grows on its own.
+
+## Quick start (macOS / Linux / Windows)
+
+Requires Python 3.11+.
 
 ```sh
 git clone https://github.com/TheComplianceAide/guest-chat-qa.git
 cd guest-chat-qa
-python3.12 -m venv .venv
-source .venv/bin/activate
+python -m venv .venv
+. .venv/bin/activate          # Windows: .venv\Scripts\activate
 python -m pip install -r requirements-local.txt
 python -m playwright install chromium
-python -m pytest -q
+python -m llm_live --port 8618
 ```
 
-The tests use local pages. One test skips unless you set up the [local Qwen model](LOCAL.md). Running the tests never messages a public chatbot.
+Then:
 
-## Choose a test
+- **Chat UI:** http://127.0.0.1:8618
+- **Endpoint settings panel:** http://127.0.0.1:8618/admin.html
+- **OpenAI-compatible API:** http://127.0.0.1:8618/v1
 
-| Command | What it does | Evidence |
-| --- | --- | --- |
-| `verify-local` | Asks a fictional store about returns and express shipping using a local model | Checks the browser conversation against server records and the expected policy |
-| `compare-ten` | Opens ten named consumer products in fresh browser contexts and tries one question where guest chat is available | Records screenshots, accessible page text, event timestamps and a JSON result per product |
+There are also `serve.sh` (macOS/Linux) and `serve.bat` (Windows) wrappers.
 
-The [local demo guide](LOCAL.md) includes the model download, optional recording and all test commands.
+## Use it like a paid provider
 
-### Live comparison
+Point any OpenAI-protocol client at the local server with an arbitrary API key:
 
-This command contacts third-party services and can send **what model are you** to each available guest chat. It uses the services' regular web interfaces. Review the applicable terms before running it.
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8618/v1", api_key="anything")
+reply = client.chat.completions.create(
+    model="guest-auto",                       # or "guest-fanout"
+    messages=[{"role": "user", "content": "hello"}],
+)
+print(reply.choices[0].message.content)
+```
 
 ```sh
-python main.py compare-ten --visible --out "guest-runs/$(date +%Y%m%d-%H%M%S)"
+curl http://127.0.0.1:8618/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"guest-fanout","messages":[{"role":"user","content":"hi"}],"fanout":10}'
 ```
 
-The fixed sample covers ChatGPT, Google Gemini, Perplexity, Duck.ai, KoalaChat, Claude, Microsoft Copilot, Poe, ChatGOT and Qwen Chat. The ChatGOT check follows its migration link for the access check only. The runner uses no saved profile, supplies no birth year and leaves human verification to the site. It does not take a target list or send messages through the catalog commands.
+### Connecting agent harnesses
 
-### Interpret a run
+- **OpenCode** - add a custom provider with `baseURL: http://127.0.0.1:8618/v1`, any API key, and model id `guest-auto`.
+- **Codex CLI** - add to `~/.codex/config.toml`:
 
-Open `results.json` and inspect the matching numbered folder. The command expects a new output directory each time.
+```toml
+[model_providers.guest-relay]
+name = "Guest Relay"
+base_url = "http://127.0.0.1:8618/v1"
+wire_api = "chat"
 
-- `attempted` means the tool tried the send action. The page can still block delivery.
-- `prompt_visible` means the question appeared in the conversation.
-- `relevant_reply` requires an answer that addresses the question. A reply can acknowledge that the model version is unknown. Model identities are self-reported.
-- `evidence_source=completed_conversation` means the reader paired the exact prompt with a completed assistant turn on the final screen.
-- A login screen, outage or challenge describes that session. Check the screenshots before drawing conclusions about product behavior.
+[profiles.guest]
+model = "guest-auto"
+model_provider = "guest-relay"
+```
 
-The reader uses English text and product-specific controls. UI changes can cause missed answers. Generated screenshots, page text, recordings and database files may contain session details. Keep them private unless you have reviewed them.
+then run `codex --profile guest`.
 
-## Catalog and attribution
+## Chat modes
 
-The original catalog commands remain available through `python main.py --help`. Detection alone leaves guest access untested. The live comparison and local demo store their results separately from the catalog.
+| Mode | What it does |
+| --- | --- |
+| `Route` | Tries endpoints one at a time until one returns a real answer |
+| `Ask N` (1-50) | Asks N endpoints in parallel, judges the answers locally, returns the best |
 
-Guest Chat QA builds on [ralenjor/chatfinder at 8cbafcf](https://github.com/ralenjor/chatfinder/tree/8cbafcfdc13a8f9be45ee3f678ec2ffa189ebd76). This edition adds the local test app, guest reply verification, a fixed browser comparison, evidence capture and regression tests. The original copyright notice and [MIT license](LICENSE) are retained.
+## Enable the local judge
+
+The classifier gate runs without extra setup. For the model-ranked judge, install [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-completion` on your PATH) and download the model per [LOCAL.md](LOCAL.md), then start the server with:
+
+```sh
+GUEST_QA_MODEL="$PWD/.venv/qwen2.5-0.5b-instruct-q4_k_m.gguf" python -m llm_live
+```
+
+## QA and discovery commands
+
+The original signed-out QA toolkit is still here:
+
+| Command | What it does |
+| --- | --- |
+| `python main.py verify-local --model <gguf>` | Acceptance test against the bundled local support demo |
+| `python main.py compare-ten` | Fixed ten-product guest UI comparison with evidence capture |
+| `python main.py discover` | Continuous discovery of new chat sites |
+| `python main.py check <url>` | Check a single URL for a chat widget |
+| `python main.py list` / `stats` / `export` | Inspect the discovery database |
+
+## API surface
+
+| Route | Purpose |
+| --- | --- |
+| `GET /` | Chat UI |
+| `GET /admin.html` | Endpoint settings panel: hosts, status, latency, fails |
+| `POST /api/chat` | `{message, mode, n}` - route or fan-out |
+| `POST /api/probe` | Probe N endpoints now |
+| `POST /api/discover` | Run one discovery round |
+| `GET /api/endpoints` | Full endpoint metadata |
+| `GET /v1/models`, `POST /v1/chat/completions` | OpenAI-compatible API |
+
+## Notes and limits
+
+Anonymous in the account sense: no logins, no cookies, ephemeral contexts. Sites still see your IP; route through a proxy if that matters. Replies come from third-party public chats and can be wrong - the gate filters failures, not inaccuracies. Availability varies by site and day; the failover and gardener absorb that. Reviews the terms of the services involved before heavy use.
+
+Guest Chat QA builds on [ralenjor/chatfinder at 8cbafcf](https://github.com/ralenjor/chatfinder/tree/8cbafcfdc13a8f9be45ee3f678ec2ffa189ebd76) under the [MIT license](LICENSE).
