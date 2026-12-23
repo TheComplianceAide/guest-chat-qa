@@ -1,6 +1,7 @@
 """Local server for the live off-the-land LLM chat UI."""
 
 import asyncio
+import csv
 import time
 from urllib.parse import urlsplit
 import uuid
@@ -53,6 +54,14 @@ class DiscoverRequest(BaseModel):
 async def build_pool():
     """Merge curated sites, HF Spaces demos and previously discovered bots."""
     before = len(relay.pool.specs)
+    csv_path = Path("data/All-listings.csv")
+    if csv_path.exists():
+        with csv_path.open(encoding="utf-8-sig") as handle:
+            for row in csv.DictReader(handle):
+                url = (row.get("official_url") or "").strip()
+                name = (row.get("product") or url).strip()
+                if url.startswith("http"):
+                    relay.pool.add(name, url, quality=5)
     for name, url in await fetch_spaces():
         relay.pool.add(name, url, quality=10)
     db = Database()

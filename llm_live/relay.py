@@ -484,7 +484,7 @@ def pick_best(answers, message, gate):
         passing = answers
     top = sorted(passing, key=lambda a: (a["support"], len(a["reply"])), reverse=True)
     if hasattr(gate, "rank") and gate.available:
-        shortlist = [a["reply"] for a in top[:5]]
+        shortlist = [a["reply"] for a in top[:12]]
         pick = gate.rank(message, shortlist)
         if pick is not None:
             return top[pick]
