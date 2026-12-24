@@ -44,29 +44,29 @@
 
   <!-- Pool -->
   <rect x="300" y="290" width="180" height="120" rx="10" fill="#ffffff" stroke="#d0d7de"/>
-  <text x="390" y="316" text-anchor="middle" font-size="13" font-weight="600" fill="#24292f">Seed pool (400+)</text>
-  <text x="390" y="340" text-anchor="middle" font-size="11" fill="#57606a">curated chats</text>
-  <text x="390" y="358" text-anchor="middle" font-size="11" fill="#57606a">HuggingFace Spaces</text>
-  <text x="390" y="376" text-anchor="middle" font-size="11" fill="#57606a">discovered sites</text>
-  <text x="390" y="394" text-anchor="middle" font-size="11" fill="#57606a">endpoint metadata</text>
+  <text x="390" y="316" text-anchor="middle" font-size="13" font-weight="600" fill="#24292f">Hybrid pool (5,600+)</text>
+  <text x="390" y="340" text-anchor="middle" font-size="11" fill="#57606a">zero-key free HTTP APIs</text>
+  <text x="390" y="358" text-anchor="middle" font-size="11" fill="#57606a">curated + 3,303 CSV</text>
+  <text x="390" y="376" text-anchor="middle" font-size="11" fill="#57606a">RUNNING HF Spaces + GitHub</text>
+  <text x="390" y="394" text-anchor="middle" font-size="11" fill="#57606a">per-endpoint health + latency</text>
 
   <!-- Browsers -->
   <rect x="60" y="290" width="180" height="120" rx="10" fill="#ffffff" stroke="#d0d7de"/>
-  <text x="150" y="316" text-anchor="middle" font-size="13" font-weight="600" fill="#24292f">Signed-out browsers</text>
-  <text x="150" y="340" text-anchor="middle" font-size="11" fill="#57606a">fresh Chromium context</text>
-  <text x="150" y="358" text-anchor="middle" font-size="11" fill="#57606a">types into the site composer</text>
-  <text x="150" y="376" text-anchor="middle" font-size="11" fill="#57606a">scrapes the reply</text>
+  <text x="150" y="316" text-anchor="middle" font-size="13" font-weight="600" fill="#24292f">Hybrid drivers</text>
+  <text x="150" y="340" text-anchor="middle" font-size="11" fill="#57606a">direct HTTP API + tools</text>
+  <text x="150" y="358" text-anchor="middle" font-size="11" fill="#57606a">signed-out Chromium fallback</text>
+  <text x="150" y="376" text-anchor="middle" font-size="11" fill="#57606a">ground-truth Paris+42 probe</text>
   <text x="150" y="394" text-anchor="middle" font-size="11" fill="#57606a">no cookies, no login</text>
 
   <!-- Sites -->
   <rect x="60" y="440" width="680" height="40" rx="10" fill="#eef6f1" stroke="#c4dccd"/>
-  <text x="400" y="465" text-anchor="middle" font-size="12" fill="#24292f">Public guest LLM chats: Duck.ai - Gemini - ChatGPT - Perplexity - Lumo - Qwen - HF Spaces - ...</text>
+  <text x="400" y="465" text-anchor="middle" font-size="12" fill="#24292f">Free APIs (OVHcloud, GrexLabs, Kilo, Pollinations, AI Horde, FLM) + Guest Chats (Gemini, Lumo, ChatGLM, HF Spaces...)</text>
 
   <!-- Gardener -->
   <rect x="560" y="250" width="150" height="70" rx="10" fill="#fff9f2" stroke="#c9855b"/>
-  <text x="635" y="276" text-anchor="middle" font-size="13" font-weight="600" fill="#24292f">Gardener</text>
-  <text x="635" y="296" text-anchor="middle" font-size="11" fill="#57606a">probes / prunes / grows</text>
-  <text x="635" y="312" text-anchor="middle" font-size="11" fill="#57606a">runs every 5 minutes</text>
+  <text x="635" y="276" text-anchor="middle" font-size="13" font-weight="600" fill="#24292f">Gardener + Agent</text>
+  <text x="635" y="296" text-anchor="middle" font-size="11" fill="#57606a">self-seeding via own /v1</text>
+  <text x="635" y="312" text-anchor="middle" font-size="11" fill="#57606a">probes / prunes / grows</text>
 
   <!-- arrows -->
   <line x1="220" y1="160" x2="298" y2="160" stroke="#8a8f94" stroke-width="1.5" marker-end="url(#arrow)"/>

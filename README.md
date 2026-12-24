@@ -4,7 +4,7 @@
 
 **An always-on relay of anonymous, sign-up-free LLM chats - served as a local OpenAI-compatible API.**
 
-No accounts. No API keys. The harness drives each site's own signed-out guest chat in a real browser, filters replies with a local open-source judge, and heals its pool of 400+ endpoints in the background.
+No accounts. No API keys required. The harness combines zero-key public OpenAI-compatible APIs with a 5,600+ pool of signed-out guest LLM chats, filters and ranks replies with a local open-source Qwen judge, and runs a self-seeding background agent that continuously discovers and verifies new live endpoints.
 
 ![architecture](docs/architecture.svg)
 
@@ -18,11 +18,10 @@ The snapshot includes 2,728 Hugging Face Spaces and 575 vendor websites. This sa
 
 ## How it works
 
-1. **Seed pool** - a curated list of guest-accessible chats plus hundreds of public Hugging Face Spaces demos, merged into one pool of endpoints.
-2. **Router** - every request walks the pool by health score. Sites behind sign-in walls, bot checks or outages are skipped automatically and cool down.
-3. **Signed-out browser** - a fresh Chromium context types your message into the site's own composer and scrapes the reply. Nothing is logged in, nothing is stored.
-4. **Classifier gate** - a heuristic gate, and optionally a local Qwen 0.5B judge (llama.cpp), rejects gate pages, error text and echoes, and ranks fan-out answers to pick the best one.
-5. **Gardener** - a background loop probes stale endpoints, prunes dead ones, runs discovery rounds, and refreshes the catalog. The pool heals and grows on its own.
+1. **Hybrid pool (5,600+ seeds)** - merges zero-key public OpenAI-compatible APIs (OVHcloud AI Endpoints, GrexLabs `:free`, Kilo Gateway `:free`, AI Horde, Pollinations, FLM, Murakumo), auto-detected local Ollama/LM Studio servers, optional env-keyed free tiers, 80+ curated web chats, the 3,303-listing CSV catalog, up to 4,000 live `RUNNING` Hugging Face Spaces (`.hf.space`), and live deployed GitHub chat demos.
+2. **Verified-first router** - routes to ground-truth verified live endpoints first, sorted by latency. HTTP API endpoints handle fast sub-3s replies and native OpenAI tool calling, while signed-out Chromium contexts drive public guest web chats as a deep fallback layer. Rate limits (`429`/`402`) trigger a short 60s cooldown so endpoints rotate smoothly.
+3. **Ground-truth probing & local judge** - every endpoint is verified with a factual probe (`Paris` + `42`) rather than a generic ping. Replies pass through a structural filter (rejecting echoes, API-key walls, login gates, and search-snippet junk) plus an optional fast async local Qwen 0.5B judge (`llama.cpp`, ~0.5s per verdict) that also ranks best-of-N fan-out answers.
+4. **Self-seeding agent + gardener** - a background gardener heals and prunes endpoints continuously, while an optional self-seeding agent calls its own `/v1/chat/completions` endpoint to brainstorm fresh search queries, batch-triage candidate sites, and live-probe them directly into the pool.
 
 ## Quick start (macOS / Linux / Windows)
 
@@ -69,7 +68,32 @@ curl http://127.0.0.1:8618/v1/chat/completions \
 
 ### Connecting agent harnesses
 
-- **OpenCode** - add a custom provider with `baseURL: http://127.0.0.1:8618/v1`, any API key, and model id `guest-auto`.
+- **OpenCode** - save to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "guest-relay/guest-auto",
+  "provider": {
+    "guest-relay": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Guest Relay (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8618/v1",
+        "apiKey": "guest-relay-local"
+      },
+      "models": {
+        "guest-auto": { "name": "Guest Auto (failover relay)" },
+        "guest-fanout": { "name": "Guest Fanout (best of N)" },
+        "guest-fanout-5": { "name": "Guest Fanout 5 (best of 5)" }
+      }
+    }
+  }
+}
+```
+
+Then run `opencode` (TUI) or `opencode serve --port 4096` (web UI), or pass `-m guest-relay/guest-auto`.
+
 - **Codex CLI** - add to `~/.codex/config.toml`:
 
 ```toml
@@ -84,6 +108,12 @@ model_provider = "guest-relay"
 ```
 
 then run `codex --profile guest`.
+
+## Optional free-tier API keys
+
+Zero-key public APIs and guest chats work out of the box. If you also have personal free-tier API keys, export any of these before starting the server (or add custom OpenAI-compatible endpoints in `/admin.html`) and they join the same router automatically:
+
+`GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `CEREBRAS_API_KEY`, `MISTRAL_API_KEY`, `SAMBANOVA_API_KEY`, `GITHUB_TOKEN`, `HF_TOKEN`. Local Ollama (`11434`) and LM Studio (`1234`) are auto-detected if running.
 
 ## Chat modes
 
@@ -117,12 +147,16 @@ The original signed-out QA toolkit is still here:
 | Route | Purpose |
 | --- | --- |
 | `GET /` | Chat UI |
-| `GET /admin.html` | Endpoint settings panel: hosts, status, latency, fails |
+| `GET /admin.html` | Endpoint settings panel: filters (`All`, `Verified live`, `Free APIs`, `Untested`, `Failed`), sweep, agent toggle, custom API form |
 | `POST /api/chat` | `{message, mode, n}` - route or fan-out |
 | `POST /api/probe` | Probe N endpoints now |
+| `POST /api/sweep`, `GET /api/sweep/status` | Bulk concurrent seed sweep with HTTP pre-check + live progress |
+| `POST /api/context-probe` | Ladder-probe effective context length on top endpoints |
+| `POST /api/agent/start`, `/stop`, `GET /api/agent/status` | Control the self-seeding discovery agent |
+| `POST /api/endpoints/custom` | Add and immediately probe a custom OpenAI-compatible endpoint |
 | `POST /api/discover` | Run one discovery round |
-| `GET /api/endpoints` | Full endpoint metadata |
-| `GET /v1/models`, `POST /v1/chat/completions` | OpenAI-compatible API |
+| `GET /api/endpoints?filter=all\|live\|api\|untested\|failed` | Full endpoint metadata |
+| `GET /v1/models`, `POST /v1/chat/completions` | OpenAI-compatible API (streaming + tool calls, `guest-auto`, `guest-fanout`, `guest-fanout-N`) |
 
 ## Notes and limits
 
