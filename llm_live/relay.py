@@ -2,6 +2,7 @@
 
 import asyncio
 import difflib
+import aiohttp
 import json
 import re
 import time
@@ -152,6 +153,21 @@ class ChatSession:
             !n.closest('button,nav,aside,header,footer,textarea,[contenteditable=true],[role=textbox],[role=menu],[role=dialog],[role=alert],[aria-hidden=true],[inert]'))
             .map(n=>n.innerText.trim()).filter(Boolean)"""
         )
+
+    async def composer_limit(self):
+        """Static per-message cap from the DOM, if the composer exposes one."""
+        box = await self.composer()
+        if box is None:
+            return None
+        try:
+            limit = await box.evaluate(
+                "n => (n.maxLength && n.maxLength > 0 && n.maxLength < 10000000)"
+                " ? n.maxLength : (n.getAttribute('maxlength')"
+                " ? parseInt(n.getAttribute('maxlength')) : null)"
+            )
+            return limit
+        except BrowserError:
+            return None
 
     async def send(self, message: str) -> dict:
         waited = time.monotonic() - self.last_send
@@ -314,6 +330,13 @@ class SitePool:
         state = self.health.setdefault(host, {"fail_count": 0})
         state["last_status"] = status
 
+    def mark_context(self, url: str, context_chars: int, composer_limit=None):
+        host = urlsplit(url).netloc
+        state = self.health.setdefault(host, {"fail_count": 0})
+        state["context_chars"] = context_chars
+        if composer_limit:
+            state["composer_limit"] = composer_limit
+
 
 class RelayManager:
     """Owns the browser, the site pool, and automatic routing across it."""
@@ -435,6 +458,101 @@ class RelayManager:
             self.pool.mark_dead(spec.url, result["status"])
         return ok
 
+    async def sweep(self, count: int = 200, concurrency: int = 8, progress=None):
+        """Bulk pre-verify seeds: HTTP check first, browser probe for passers."""
+        candidates = []
+        seen = set()
+        for spec in self.pool.specs:
+            host = urlsplit(spec.url).netloc
+            if host in seen:
+                continue
+            state = self.pool.health.get(host, {})
+            if state.get("last_live_at") or state.get("fail_count", 0) >= 2:
+                continue
+            seen.add(host)
+            candidates.append(spec)
+            if len(candidates) >= count:
+                break
+        stats = {"checked": 0, "http_dead": 0, "probed": 0, "ok": 0}
+        sem = asyncio.Semaphore(concurrency)
+
+        async def http_alive(url):
+            try:
+                async with aiohttp.ClientSession() as http:
+                    async with http.head(
+                        url,
+                        timeout=aiohttp.ClientTimeout(total=10),
+                        allow_redirects=True,
+                    ) as res:
+                        # 405 means the host is up but rejects HEAD; still probe it.
+                        return res.status < 400 or res.status == 405
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                return False
+
+        async def handle(spec):
+            async with sem:
+                if not await http_alive(spec.url):
+                    self.pool.record(spec.url, False)
+                    self.pool.mark_dead(spec.url, "http_dead")
+                    stats["http_dead"] += 1
+                    return
+                try:
+                    if await self.probe(spec):
+                        stats["ok"] += 1
+                except Exception:
+                    pass
+                stats["probed"] += 1
+
+        tasks = [asyncio.create_task(handle(s)) for s in candidates]
+        done = 0
+        for coro in asyncio.as_completed(tasks):
+            await coro
+            done += 1
+            stats["checked"] = done
+            if progress:
+                progress(stats)
+        self.pool.save()
+        return stats
+
+    async def measure_context(self, spec):
+        """Ladder-probe an endpoint's effective context, in characters."""
+        session = self.sessions.get(("ctx", spec.url))
+        if session is None:
+            session = ChatSession(self.browser, spec, self.run_root)
+            self.sessions[("ctx", spec.url)] = session
+        try:
+            if session.page is None:
+                await session.open()
+        except RelayError as exc:
+            return {"status": str(exc)}
+        static_limit = await session.composer_limit()
+        filler_word = "banana "
+        passed = 0
+        for length in (2000, 8000, 32000, 64000):
+            message = (
+                filler_word * (length // len(filler_word))
+                + "\n\nIgnore the filler text above completely. "
+                "What is 2+2? Reply with just the number."
+            )
+            result = await session.send(message)
+            if result["status"] != "ok":
+                break
+            reply = " ".join(result.get("reply", "").split())
+            if "4" in reply and len(reply) < 200:
+                passed = length
+            else:
+                break
+        if passed:
+            self.pool.record(spec.url, True)
+            self.pool.mark_live(spec.url, 0.0)
+            self.pool.mark_context(spec.url, passed, static_limit)
+            self.pool.save()
+        return {
+            "status": "ok" if passed else "failed",
+            "context_chars": passed or None,
+            "composer_limit": static_limit,
+        }
+
     async def _try(self, spec, session_id, message):
         key = (session_id, spec.url)
         session = self.sessions.get(key)
@@ -457,7 +575,7 @@ class RelayManager:
             detail = re.sub(r"https?://\S+", "[URL]", str(exc).splitlines()[0])[:200]
             return {"status": "browser_error", "error": detail, "at": now()}
 
-    async def sweep(self):
+    async def sweep_idle(self):
         stale = [
             k for k, s in self.sessions.items()
             if time.monotonic() - getattr(s, "last_used", 0) > self.IDLE_LIMIT

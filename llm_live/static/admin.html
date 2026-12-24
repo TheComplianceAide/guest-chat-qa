@@ -27,8 +27,11 @@ td a { color: var(--text); }
   <h1>Guest Chat Live - endpoint settings</h1>
   <div class="row">
     <span class="stats" id="stats"></span>
+    <span class="stats" id="sweep-note"></span>
     <span style="flex:1"></span>
     <button class="btn" id="probe">Probe now</button>
+    <button class="btn" id="sweep">Sweep untested</button>
+    <button class="btn" id="agent">Agent: start</button>
     <button class="btn" id="discover">Discover sites</button>
     <button class="btn" id="refresh">Refresh</button>
   </div>
@@ -77,7 +80,50 @@ $("discover").onclick = async (e) => {
   catch (err) { e.target.textContent = err.message; }
   await load(); e.target.disabled = false; setTimeout(() => e.target.textContent = "Discover sites", 2500);
 };
+
+async function pollSweep() {
+  const s = await fetch("/api/sweep/status").then(r => r.json());
+  $("sweep-note").textContent = s.running
+    ? `Sweeping... ${s.stats.checked || 0} done (ok ${s.stats.ok || 0}, http-dead ${s.stats.http_dead || 0}, probed ${s.stats.probed || 0})`
+    : (s.stats && s.stats.checked ? `Last sweep: ${s.stats.checked} checked, ${s.stats.ok} ok, ${s.stats.http_dead} http-dead` : "");
+  return s.running;
+}
+$("sweep").onclick = async (e) => {
+  const res = await post("/api/sweep", {count: 2000, concurrency: 8});
+  if (!res.started) return;
+  e.target.disabled = true;
+  const timer = setInterval(async () => {
+    const running = await pollSweep();
+    if (!running) {
+      clearInterval(timer);
+      e.target.disabled = false;
+      load();
+    }
+  }, 3000);
+};
+
+$("agent").onclick = async (e) => {
+  const s = await fetch("/api/agent/status").then(r => r.json());
+  if (s.running) {
+    await post("/api/agent/stop");
+    e.target.textContent = "Agent: start";
+  } else {
+    await post("/api/agent/start");
+    e.target.textContent = "Agent: stop";
+  }
+};
+
+async function pollAgent() {
+  const s = await fetch("/api/agent/status").then(r => r.json());
+  $("agent").textContent = s.running ? "Agent: stop" : "Agent: start";
+  if (s.cycles) {
+    $("sweep-note").textContent += (s.running ? " | agent cycle " + s.cycles + " running" : " | agent: " + s.cycles + " cycles, " + s.found_total + " found");
+  }
+}
+
 load();
+pollSweep();
+pollAgent();
 </script>
 </body>
 </html>

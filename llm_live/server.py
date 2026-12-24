@@ -21,6 +21,7 @@ from searcher import Searcher
 
 from .hf_pool import fetch_spaces
 from .relay import RelayManager
+from .agent import AgentEngine
 from .openai_compat import (
     CompletionRequest,
     chunk_payload,
@@ -36,6 +37,9 @@ DISCOVER_URL_LIMIT = 8
 
 app = FastAPI(title="Guest Chat Live")
 relay = RelayManager(RUNS, POOL)
+agent = AgentEngine(
+    "http://127.0.0.1:8618", Path("llm_live/agent_log.jsonl"), pool=relay.pool
+)
 _discover_lock = asyncio.Lock()
 _pool_task = None
 
@@ -103,6 +107,10 @@ class ProbeRequest(BaseModel):
     count: int = Field(default=6, ge=1, le=25)
 
 
+class ContextRequest(BaseModel):
+    count: int = Field(default=3, ge=1, le=10)
+
+
 @app.post("/api/probe")
 async def probe_now(request: ProbeRequest):
     candidates = relay.pool.ordered()[: request.count]
@@ -116,6 +124,77 @@ async def probe_now(request: ProbeRequest):
             probed += 1
     relay.pool.save()
     return {"probed": probed, "ok": ok, "pool": len(relay.pool.specs)}
+
+
+@app.post("/api/context-probe")
+async def context_probe(request: ContextRequest):
+    """Measure effective context on the top healthy endpoints."""
+    specs = relay.pool.ordered()[: request.count]
+    results = await asyncio.gather(
+        *(relay.measure_context(s) for s in specs), return_exceptions=True
+    )
+    out = []
+    for spec, res in zip(specs, results):
+        if isinstance(res, Exception):
+            out.append({"site": spec.name, "error": type(res).__name__})
+        else:
+            out.append({"site": spec.name, **res})
+    return {"results": out}
+
+
+class SweepRequest(BaseModel):
+    count: int = Field(default=300, ge=1, le=5000)
+    concurrency: int = Field(default=8, ge=1, le=16)
+
+
+_sweep_task = None
+_sweep_status = {"running": False, "stats": {}, "started_at": None}
+
+
+@app.post("/api/sweep")
+async def start_sweep(request: SweepRequest):
+    global _sweep_task
+    if _sweep_status["running"]:
+        raise HTTPException(409, "A sweep is already running")
+
+    async def run():
+        _sweep_status.update(
+            running=True, stats={}, started_at=time.time()
+        )
+        try:
+            stats = await relay.sweep(
+                request.count,
+                request.concurrency,
+                progress=lambda s: _sweep_status.update(stats=dict(s)),
+            )
+            _sweep_status["stats"] = stats
+        finally:
+            _sweep_status["running"] = False
+
+    _sweep_task = asyncio.create_task(run())
+    return {"started": True, "count": request.count}
+
+
+@app.post("/api/agent/start")
+async def agent_start():
+    agent.start()
+    return {"started": True, "status": agent.status}
+
+
+@app.post("/api/agent/stop")
+async def agent_stop():
+    agent.stop()
+    return {"started": False, "status": agent.status}
+
+
+@app.get("/api/agent/status")
+def agent_status():
+    return agent.status
+
+
+@app.get("/api/sweep/status")
+def sweep_status():
+    return _sweep_status
 
 
 @app.get("/api/endpoints")
@@ -134,6 +213,8 @@ def endpoints():
                 "latency": state.get("latency"),
                 "fail_count": state.get("fail_count", 0),
                 "cooling": state.get("cooldown_until", 0) > time.monotonic(),
+                "context_chars": state.get("context_chars"),
+                "composer_limit": state.get("composer_limit"),
             }
         )
     rows.sort(key=lambda r: (r["cooling"], -r["quality"]))
