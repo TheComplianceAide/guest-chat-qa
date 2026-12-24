@@ -169,6 +169,6 @@ The original signed-out QA toolkit is still here:
 
 ## Notes and limits
 
-Anonymous in the account sense: no logins, no cookies, ephemeral contexts. Sites still see your IP; route through a proxy if that matters. Replies come from third-party public chats and can be wrong - the gate filters failures, not inaccuracies. Availability varies by site and day; the failover and gardener absorb that. Reviews the terms of the services involved before heavy use.
+Anonymous in the account sense: no logins, no cookies, ephemeral contexts. Sites still see your IP; route through a proxy if that matters. Replies come from third-party public chats and can be wrong - the gate filters failures, not inaccuracies. Availability varies by site and day; the failover and gardener absorb that. Review the terms of the services involved before heavy use.
 
 Guest Chat QA builds on [ralenjor/chatfinder at 8cbafcf](https://github.com/ralenjor/chatfinder/tree/8cbafcfdc13a8f9be45ee3f678ec2ffa189ebd76) under the [MIT license](LICENSE).
