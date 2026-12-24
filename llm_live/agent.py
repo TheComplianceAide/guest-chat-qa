@@ -57,16 +57,21 @@ class AgentEngine:
             "You help discover public AI chatbot websites that work without "
             f"an account. Known ones include: {', '.join(known[:8])}. "
             "Web search dorks already used:\n" + "\n".join(SEARCH_QUERIES[:6])
-            + "\n\nPropose 3 NEW diverse search queries (one per line, no "
-            "numbering) likely to find chat demo pages not yet cataloged. "
+            + "\n\nPropose 3 NEW diverse search queries (one per line, each "
+            "prefixed with 'QUERY: ') likely to find chat demo pages not yet "
+            "cataloged. "
             f"Database has {stats} prior scans."
         )
         raw = await self.ask(prompt)
-        queries = [
-            q.strip("-*0123456789. ").strip()
-            for q in (raw or "").splitlines()
-            if q.strip() and len(q.strip()) < 120 and "http" not in q.lower()
-        ][:3] or list(SEARCH_QUERIES)[:3]
+        queries = []
+        for line in (raw or "").splitlines():
+            match = re.match(r"(?:query|QUERY)\s*:\s*(.+)", line.strip())
+            if not match:
+                continue
+            q = match.group(1).strip()
+            if 8 < len(q) < 120 and "http" not in q.lower() and len(q.split()) >= 2:
+                queries.append(q)
+        queries = queries[:3] or list(SEARCH_QUERIES)[:3]
         self.log({"event": "queries", "queries": queries, "brain_reply": (raw or "")[:200]})
 
         found = []
@@ -79,11 +84,12 @@ class AgentEngine:
                     verdict = await self.ask(
                         f"Is '{r.title}' ({r.url}) likely to be an interactive "
                         "AI chat page a visitor can use without signing in? "
-                        "Answer only YES or NO."
+                        "Answer with exactly one word: YES or NO."
                     )
                     self.log({"event": "judge", "url": r.url,
                               "verdict": (verdict or "")[:20]})
-                    if not verdict or "YES" not in verdict.upper():
+                    first = (verdict or "").strip().split()
+                    if not first or first[0].upper() != "YES":
                         db.add_scanned_url(r.url, "none")
                         continue
                     crawl = await crawler.crawl(r.url)
