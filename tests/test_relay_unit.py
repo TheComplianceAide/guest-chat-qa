@@ -12,7 +12,14 @@ from llm_live.classifier import (
 )
 from llm_live.hf_pool import canonicalize_url
 from llm_live.openai_compat import Message, completion_payload, raw_messages, transcript
-from llm_live.relay import SitePool, health_key, spec_key
+from llm_live.relay import (
+    SitePool,
+    _format_tool_calls_for_judge,
+    _validate_tool_calls,
+    health_key,
+    pick_best_async,
+    spec_key,
+)
 from llm_live.tools_mcp import (
     ToolRegistry,
     augment_prompt_with_tools,
@@ -148,3 +155,25 @@ def test_mcp_server_rpc_initialize_and_list(tmp_path: Path):
     listed = asyncio.run(handle_mcp_server_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, None, reg))
     tool_names = {t["name"] for t in listed["result"]["tools"]}
     assert {"ask_llm", "relay_endpoints", "web_search"} <= tool_names
+
+
+def test_fanout_tool_call_validation_and_ranking():
+    import asyncio
+    from llm_live.classifier import HeuristicGate
+
+    valid = {"write", "bash"}
+    good_tc = [{"id": "c1", "type": "function", "function": {"name": "write", "arguments": '{"filePath":"a.py","content":"print(1)"}'}}]
+    bad_json_tc = [{"id": "c2", "type": "function", "function": {"name": "write", "arguments": "{broken"}}]
+    unknown_tc = [{"id": "c3", "type": "function", "function": {"name": "nope", "arguments": "{}"}}]
+    assert _validate_tool_calls(good_tc, valid) == good_tc
+    assert _validate_tool_calls(bad_json_tc, valid) is None
+    assert _validate_tool_calls(unknown_tc, valid) is None
+
+    answers = [
+        {"site": "A", "reply": "You can create a.py yourself.", "tool_calls": None, "judge_text": "You can create a.py yourself."},
+        {"site": "B", "reply": "", "tool_calls": good_tc, "judge_text": _format_tool_calls_for_judge("", good_tc)},
+        {"site": "C", "reply": "", "tool_calls": good_tc, "judge_text": _format_tool_calls_for_judge("", good_tc)},
+    ]
+    best = asyncio.run(pick_best_async(answers, "Create a.py", HeuristicGate()))
+    assert best["tool_calls"] == good_tc
+    assert best["site"] in ("B", "C")

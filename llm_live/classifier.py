@@ -177,15 +177,17 @@ class LlamaGate(HeuristicGate):
 
     def _rank_prompt(self, message: str, candidates: list[str]) -> str:
         listing = "\n".join(
-            f"{i + 1}. {text[:320]}" for i, text in enumerate(candidates)
+            f"{i + 1}. {text[:420]}" for i, text in enumerate(candidates)
         )
         return (
-            "<|im_start|>system\nYou compare chatbot answers. Choose the most "
-            "helpful, accurate and direct answer to the question. Reply with "
-            "only the number of the best answer.<|im_end|>\n"
+            "<|im_start|>system\nYou compare candidate AI responses (text answers "
+            "or [TOOL] calls). Choose the single most accurate, complete, and "
+            "actionable response to the request. Prefer valid tool calls when "
+            "the user asks to create/edit/run files. Reply with ONLY the number "
+            "of the best response.<|im_end|>\n"
             "<|im_start|>user\n"
-            f"Question: {message[:350]}\n\n{listing}\n\n"
-            "Best answer number:<|im_end|>\n<|im_start|>assistant\n"
+            f"Request: {message[-400:]}\n\n{listing}\n\n"
+            "Best response number:<|im_end|>\n<|im_start|>assistant\n"
         )
 
     @staticmethod

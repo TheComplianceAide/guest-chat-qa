@@ -577,12 +577,21 @@ async def v1_chat(request: CompletionRequest):
                     pass
             result = await relay.chat_fanout(
                 session_id,
-                prompt,
+                prompt_for_browser,
                 size=size,
                 messages=msgs,
+                tools=request.tools,
+                tool_choice=request.tool_choice,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
             )
+            if result.get("status") == "ok":
+                print(
+                    f"[fanout] model={request.model} asked={result.get('asked')} "
+                    f"answers={result.get('answers')} winner={result.get('site')} "
+                    f"tools={bool(result.get('tool_calls'))}",
+                    flush=True,
+                )
         else:
             result = await relay.chat_auto(
                 session_id,

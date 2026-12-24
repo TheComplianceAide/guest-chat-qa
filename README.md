@@ -73,7 +73,7 @@ curl http://127.0.0.1:8618/v1/chat/completions \
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "guest-relay/guest-auto",
+  "model": "guest-relay/guest-fanout-5",
   "provider": {
     "guest-relay": {
       "npm": "@ai-sdk/openai-compatible",
@@ -83,16 +83,17 @@ curl http://127.0.0.1:8618/v1/chat/completions \
         "apiKey": "guest-relay-local"
       },
       "models": {
-        "guest-auto": { "name": "Guest Auto (failover relay)" },
-        "guest-fanout": { "name": "Guest Fanout (best of N)" },
-        "guest-fanout-5": { "name": "Guest Fanout 5 (best of 5)" }
+        "guest-fanout-5": { "name": "Guest Fanout 5 (best of 5, Qwen judged)" },
+        "guest-fanout-3": { "name": "Guest Fanout 3 (best of 3, Qwen judged)" },
+        "guest-fanout": { "name": "Guest Fanout 10 (best of 10, Qwen judged)" },
+        "guest-auto": { "name": "Guest Auto (single fast failover)" }
       }
     }
   }
 }
 ```
 
-Then run `opencode` (TUI) or `opencode serve --port 4096` (web UI), or pass `-m guest-relay/guest-auto`.
+Then run `opencode` (TUI) or `opencode serve --port 4096` (web UI). Every turn fans out to 5 live endpoints in parallel and lets the local Qwen judge pick the best answer or tool call.
 
 - **Codex CLI** - add to `~/.codex/config.toml`:
 

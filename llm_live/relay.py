@@ -632,13 +632,20 @@ class RelayManager:
         size: int = 10,
         *,
         messages: list[dict] | None = None,
+        tools: list | None = None,
+        tool_choice=None,
         temperature: float | None = None,
         max_tokens: int | None = None,
     ):
-        """Ask several endpoints the same question; return the best answer."""
-        candidates = self.pool.ordered()[: max(size, 1)]
+        """Ask N endpoints in parallel and let the local classifier pick the best."""
+        candidates = self.pool.ordered(prefer_api=bool(tools))[: max(size, 1)]
         started = time.monotonic()
         sem = asyncio.Semaphore(FANOUT_CONCURRENCY)
+        valid_tool_names = {
+            t.get("function", {}).get("name", "")
+            for t in (tools or [])
+            if isinstance(t, dict)
+        }
 
         async def run_one(spec):
             async with sem:
@@ -648,6 +655,8 @@ class RelayManager:
                     f"{session_id}-f",
                     message,
                     messages=messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
                     temperature=temperature,
                     max_tokens=max_tokens,
                 )
@@ -660,13 +669,38 @@ class RelayManager:
         attempts, answers = [], []
         for spec, result in zip(candidates, results):
             if isinstance(result, Exception):
-                status, reply, latency = f"crash_{type(result).__name__}", "", 0.0
+                status, reply, tool_calls, latency = (
+                    f"crash_{type(result).__name__}",
+                    "",
+                    None,
+                    0.0,
+                )
             else:
                 res, latency = result
-                status, reply = res["status"], clean_reply(res.get("reply", ""), message)
+                status = res["status"]
+                reply = clean_reply(res.get("reply", ""), message)
+                tool_calls = _validate_tool_calls(res.get("tool_calls"), valid_tool_names)
             sk = spec_key(spec)
-            if status == "ok" and await self.gate.acheck(reply, message):
-                answers.append({"site": spec.name, "reply": reply})
+            if status == "ok" and tool_calls:
+                answers.append(
+                    {
+                        "site": spec.name,
+                        "reply": reply,
+                        "tool_calls": tool_calls,
+                        "judge_text": _format_tool_calls_for_judge(reply, tool_calls),
+                    }
+                )
+                self.pool.record(spec.url, True, key=sk)
+                self.pool.mark_live(spec.url, latency, key=sk, verified=True)
+            elif status == "ok" and await self.gate.acheck(reply, message):
+                answers.append(
+                    {
+                        "site": spec.name,
+                        "reply": reply,
+                        "tool_calls": None,
+                        "judge_text": reply,
+                    }
+                )
                 self.pool.record(spec.url, True, key=sk)
                 self.pool.mark_live(spec.url, latency, key=sk, verified=True)
             else:
@@ -686,8 +720,10 @@ class RelayManager:
         return {
             "status": "ok",
             "reply": best["reply"],
+            "tool_calls": best.get("tool_calls"),
             "site": best["site"],
             "attempts": attempts,
+            "asked": len(candidates),
             "answers": len(answers),
             "at": now(),
         }
@@ -958,20 +994,62 @@ def pick_best(answers, message, gate):
     return top[0]
 
 
+def _validate_tool_calls(tool_calls, valid_names: set[str]):
+    """Keep only well-formed OpenAI tool calls with valid JSON arguments."""
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return None
+    cleaned = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        name = (fn.get("name") or "").strip()
+        if not name or (valid_names and name not in valid_names):
+            continue
+        args = fn.get("arguments", "{}")
+        if isinstance(args, str):
+            try:
+                json.loads(args)
+            except json.JSONDecodeError:
+                continue
+        cleaned.append(tc)
+    return cleaned or None
+
+
+def _format_tool_calls_for_judge(reply: str, tool_calls: list[dict]) -> str:
+    parts = []
+    for tc in tool_calls[:4]:
+        fn = tc.get("function") or {}
+        parts.append(f"[TOOL] {fn.get('name')}({str(fn.get('arguments', ''))[:260]})")
+    prefix = f"{reply[:120]} " if reply else ""
+    return (prefix + " ; ".join(parts)).strip()
+
+
 async def pick_best_async(answers, message, gate):
-    """Async consensus + local LLM ranking across up to 12 answers."""
+    """Async consensus + local LLM ranking across up to 12 text/tool answers."""
     for answer in answers:
+        jtext = answer.get("judge_text") or answer.get("reply") or ""
         answer["support"] = sum(
             1
             for other in answers
             if other is not answer
             and difflib.SequenceMatcher(
-                None, answer["reply"].lower(), other["reply"].lower()
+                None,
+                jtext.lower()[:400],
+                (other.get("judge_text") or other.get("reply") or "").lower()[:400],
             ).ratio() > 0.55
         )
-    top = sorted(answers, key=lambda a: (a["support"], len(a["reply"])), reverse=True)
+    top = sorted(
+        answers,
+        key=lambda a: (
+            a["support"],
+            1 if a.get("tool_calls") else 0,
+            len(a.get("judge_text") or a.get("reply") or ""),
+        ),
+        reverse=True,
+    )
     if hasattr(gate, "arank") and gate.available and len(top) >= 2:
-        shortlist = [a["reply"] for a in top[:12]]
+        shortlist = [a.get("judge_text") or a.get("reply") or "" for a in top[:12]]
         pick = await gate.arank(message, shortlist)
         if pick is not None:
             return top[pick]
