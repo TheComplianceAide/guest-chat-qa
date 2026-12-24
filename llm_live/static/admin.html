@@ -67,6 +67,23 @@ td a { color: var(--text); }
     <thead><tr><th>Endpoint</th><th>Type</th><th>Host</th><th>Status</th><th>Last live</th><th>Latency</th><th>Context</th><th>Fails</th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
+
+  <h2 style="font-size:15px;font-weight:600;margin:28px 0 6px;">Tools &amp; MCP servers</h2>
+  <div class="stats" id="mcp-summary" style="margin-bottom:8px"></div>
+  <form class="add-form" id="mcp-form">
+    <input id="m-name" placeholder="Server name (e.g. filesystem)" style="width:150px" required>
+    <select id="m-transport" style="background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit;font-size:12px;">
+      <option value="http">HTTP (Streamable)</option>
+      <option value="stdio">stdio (local command)</option>
+    </select>
+    <input id="m-target" placeholder="URL (http://...) or command + args (e.g. npx -y ...)" style="flex:1;min-width:240px" required>
+    <button class="btn" type="submit" id="m-add">Connect MCP</button>
+    <span class="stats" id="m-note"></span>
+  </form>
+  <table>
+    <thead><tr><th>MCP Server</th><th>Transport</th><th>Target</th><th>Status</th><th>Tools</th><th></th></tr></thead>
+    <tbody id="mcp-rows"></tbody>
+  </table>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -198,9 +215,67 @@ async function pollAgent() {
 }
 
 load();
+loadMCP();
 pollSweep();
 pollAgent();
 setInterval(() => { pollSweep(); pollAgent(); }, 10000);
+
+async function loadMCP() {
+  const data = await fetch("/api/tools").then(r => r.json());
+  $("mcp-summary").textContent =
+    `Built-in tools: ${(data.builtin_tools || []).join(", ")} | Total active: ${data.total_tools} | This server also exposes MCP at ${location.origin}/mcp`;
+  const tbody = $("mcp-rows");
+  tbody.textContent = "";
+  for (const s of data.mcp_servers || []) {
+    const tr = document.createElement("tr");
+    for (const val of [s.name, s.transport, s.target]) {
+      const td = document.createElement("td"); td.textContent = val; tr.append(td);
+    }
+    const tdSt = document.createElement("td");
+    tdSt.className = s.connected ? "ok" : "bad";
+    tdSt.textContent = s.connected ? "connected" : (s.error || "disconnected");
+    const tdTools = document.createElement("td");
+    tdTools.textContent = (s.tools || []).join(", ") || "-";
+    const tdAct = document.createElement("td");
+    const del = document.createElement("button");
+    del.className = "btn"; del.textContent = "Remove";
+    del.onclick = async () => {
+      await fetch(`/api/mcp/servers/${encodeURIComponent(s.name)}`, {method: "DELETE"});
+      await loadMCP();
+    };
+    tdAct.append(del);
+    tr.append(tdSt, tdTools, tdAct);
+    tbody.append(tr);
+  }
+}
+
+$("mcp-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  $("m-add").disabled = true;
+  $("m-note").textContent = "Connecting...";
+  const transport = $("m-transport").value;
+  const target = $("m-target").value.trim();
+  const body = {name: $("m-name").value.trim(), transport};
+  if (transport === "http") {
+    body.url = target;
+  } else {
+    const parts = target.split(/\s+/);
+    body.command = parts[0];
+    body.args = parts.slice(1);
+  }
+  try {
+    const r = await post("/api/mcp/servers", body);
+    $("m-note").textContent = r.connected
+      ? `Connected (${(r.tools || []).length} tools)`
+      : `Failed: ${r.error || "error"}`;
+    $("mcp-form").reset();
+    await loadMCP();
+  } catch (err) {
+    $("m-note").textContent = "Error: " + err.message;
+  } finally {
+    $("m-add").disabled = false;
+  }
+};
 </script>
 </body>
 </html>

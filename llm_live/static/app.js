@@ -3,6 +3,7 @@ const sessionId = crypto.randomUUID();
 let busy = false;
 let mode = "route";
 let fanoutSize = 10;
+let useTools = false;
 
 for (const id of ["mode-route", "mode-fanout"]) {
   $(id).addEventListener("click", () => {
@@ -17,6 +18,20 @@ $("fanout-n").addEventListener("input", (e) => {
   fanoutSize = Number(e.target.value);
   $("fanout-n-label").textContent = String(fanoutSize);
 });
+
+$("tools-toggle").addEventListener("click", () => {
+  useTools = !useTools;
+  $("tools-toggle").classList.toggle("active", useTools);
+});
+
+async function loadTools() {
+  try {
+    const res = await fetch("/api/tools");
+    const data = await res.json();
+    $("tools-toggle").textContent = `Tools (${data.total_tools || 0})`;
+    $("tools-toggle").title = `Built-in + MCP tools: ${(data.builtin_tools || []).join(", ")}`;
+  } catch {}
+}
 
 async function loadPool() {
   try {
@@ -50,18 +65,34 @@ $("composer").addEventListener("submit", async (e) => {
   bubble("you", message);
   const pending = bubble(
     "pending",
-    mode === "fanout" ? `Asking ${fanoutSize} endpoints in parallel...` : "Routing through public guest chats..."
+    useTools
+      ? "Thinking with tools & MCP..."
+      : mode === "fanout"
+      ? `Asking ${fanoutSize} endpoints in parallel...`
+      : "Routing through public guest chats..."
   );
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message, session_id: sessionId, mode, n: fanoutSize }),
+      body: JSON.stringify({ message, session_id: sessionId, mode, n: fanoutSize, use_tools: useTools }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || res.statusText);
     if (data.status === "ok") {
       pending.remove();
+      if (Array.isArray(data.tool_trace) && data.tool_trace.length) {
+        const details = document.createElement("details");
+        details.className = "tool-trace";
+        const summary = document.createElement("summary");
+        summary.textContent = `Used ${data.tool_trace.length} tool call${data.tool_trace.length === 1 ? "" : "s"}: ${data.tool_trace.map((t) => t.name).join(", ")}`;
+        const pre = document.createElement("pre");
+        pre.textContent = data.tool_trace
+          .map((t) => `> ${t.name}(${JSON.stringify(t.arguments)})\n${t.result}`)
+          .join("\n\n");
+        details.append(summary, pre);
+        $("transcript").append(details);
+      }
       bubble("bot", data.reply);
       const skipped = (data.attempts || []).filter((a) => a.site !== data.site).length;
       bubble(
@@ -106,3 +137,4 @@ $("message").addEventListener("keydown", (e) => {
 });
 
 loadPool();
+loadTools();

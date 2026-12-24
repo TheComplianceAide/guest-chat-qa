@@ -121,6 +121,12 @@ Zero-key public APIs and guest chats work out of the box. If you also have perso
 | --- | --- |
 | `Route` | Tries endpoints one at a time until one returns a real answer |
 | `Ask N` (1-50) | Asks N endpoints in parallel, judges the answers locally, returns the best |
+| `Tools` toggle | Runs a multi-turn tool-calling loop with built-in tools (`web_search`, `fetch_url`, `calculate`, `get_time`, `relay_status`) and any connected MCP servers |
+
+## Tool calling & MCP
+
+- **Local chat & `/v1` API as an MCP client:** Connect any `stdio` or Streamable HTTP MCP server from `/admin.html` (or `POST /api/mcp/servers`). All discovered MCP tools join the built-in tools automatically. On `/v1/chat/completions`, native OpenAI `tools` are forwarded to API backends and bridged via structured JSON fallback on browser chats.
+- **Relay as an MCP server (`POST /mcp`):** Point any MCP client at `http://127.0.0.1:8618/mcp` to call `ask_llm`, `relay_endpoints`, and `web_search` over JSON-RPC 2.0.
 
 ## Enable the local judge
 
@@ -154,6 +160,8 @@ The original signed-out QA toolkit is still here:
 | `POST /api/context-probe` | Ladder-probe effective context length on top endpoints |
 | `POST /api/agent/start`, `/stop`, `GET /api/agent/status` | Control the self-seeding discovery agent |
 | `POST /api/endpoints/custom` | Add and immediately probe a custom OpenAI-compatible endpoint |
+| `GET /api/tools`, `POST /api/mcp/servers`, `DELETE /api/mcp/servers/{name}` | Inspect built-in + MCP tools and manage MCP server connections |
+| `POST /mcp` | Standard JSON-RPC 2.0 MCP server endpoint (`ask_llm`, `relay_endpoints`, `web_search`) |
 | `POST /api/discover` | Run one discovery round |
 | `GET /api/endpoints?filter=all\|live\|api\|untested\|failed` | Full endpoint metadata |
 | `GET /v1/models`, `POST /v1/chat/completions` | OpenAI-compatible API (streaming + tool calls, `guest-auto`, `guest-fanout`, `guest-fanout-N`) |

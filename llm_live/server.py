@@ -9,7 +9,7 @@ import uuid
 from fastapi.responses import StreamingResponse
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -24,6 +24,13 @@ from .github_pool import fetch_github_demos
 from .hf_pool import canonicalize_url, fetch_spaces
 from .relay import RelayManager, spec_key
 from .agent import AgentEngine
+from .tools_mcp import (
+    ToolRegistry,
+    augment_prompt_with_tools,
+    handle_mcp_server_rpc,
+    parse_prompt_tool_calls,
+    run_tool_chat,
+)
 from .openai_compat import (
     CompletionRequest,
     chunk_payload,
@@ -40,6 +47,7 @@ DISCOVER_URL_LIMIT = 8
 
 app = FastAPI(title="Guest Chat Live")
 relay = RelayManager(RUNS, POOL)
+tools_registry = ToolRegistry(relay=relay)
 agent = AgentEngine(
     "http://127.0.0.1:8618", Path("llm_live/agent_log.jsonl"), relay=relay, pool=relay.pool
 )
@@ -52,6 +60,16 @@ class ChatRequest(BaseModel):
     session_id: str = Field(min_length=6, max_length=64)
     mode: str = Field(default="route", pattern="^(route|fanout)$")
     n: int = Field(default=10, ge=1, le=50)
+    use_tools: bool = False
+
+
+class MCPServerRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    transport: str = Field(default="http", pattern="^(http|stdio)$")
+    url: str = ""
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    headers: dict[str, str] = Field(default_factory=dict)
 
 
 class DiscoverRequest(BaseModel):
@@ -129,6 +147,7 @@ async def build_pool():
 @app.on_event("startup")
 async def start_relay():
     await relay.start()
+    await tools_registry.start()
     global _pool_task
     _pool_task = asyncio.create_task(build_pool())
     asyncio.create_task(gardener())
@@ -141,6 +160,7 @@ async def stop_relay():
     agent.stop()
     if agent.task:
         agent.task.cancel()
+    await tools_registry.stop()
     await relay.stop()
 
 
@@ -440,7 +460,11 @@ async def gardener():
 @app.post("/api/chat")
 async def chat(request: ChatRequest):
     started = time.monotonic()
-    if request.mode == "fanout":
+    if request.use_tools:
+        result = await run_tool_chat(
+            relay, tools_registry, request.session_id, request.message
+        )
+    elif request.mode == "fanout":
         result = await relay.chat_fanout(
             request.session_id, request.message, size=request.n
         )
@@ -448,6 +472,45 @@ async def chat(request: ChatRequest):
         result = await relay.chat_auto(request.session_id, request.message)
     result["seconds"] = round(time.monotonic() - started, 1)
     return result
+
+
+@app.get("/api/tools")
+def list_tools():
+    return tools_registry.describe()
+
+
+@app.post("/api/mcp/servers")
+async def add_mcp_server(request: MCPServerRequest):
+    cfg = {"transport": request.transport}
+    if request.transport == "http":
+        if not request.url.startswith(("http://", "https://")):
+            raise HTTPException(400, "HTTP MCP server requires a valid url")
+        cfg["url"] = request.url.strip()
+        if request.headers:
+            cfg["headers"] = request.headers
+    else:
+        if not request.command.strip():
+            raise HTTPException(400, "stdio MCP server requires a command")
+        cfg["command"] = request.command.strip()
+        cfg["args"] = request.args
+    return await tools_registry.add_server(request.name, cfg)
+
+
+@app.delete("/api/mcp/servers/{name}")
+async def delete_mcp_server(name: str):
+    removed = await tools_registry.remove_server(name)
+    if not removed:
+        raise HTTPException(404, "MCP server not found")
+    return {"removed": True, "name": name}
+
+
+@app.post("/mcp")
+async def mcp_server_endpoint(request: Request):
+    """Expose Guest Chat Live itself as a standard Streamable HTTP MCP server."""
+    body = await request.json()
+    if isinstance(body, list):
+        return [await handle_mcp_server_rpc(item, relay, tools_registry) for item in body]
+    return await handle_mcp_server_rpc(body, relay, tools_registry)
 
 
 @app.post("/api/discover")
@@ -499,6 +562,9 @@ async def v1_chat(request: CompletionRequest):
     if not prompt:
         raise HTTPException(400, "messages must not be empty")
     msgs = raw_messages(request.messages)
+    prompt_for_browser = (
+        augment_prompt_with_tools(prompt, request.tools) if request.tools else prompt
+    )
     session_id = "api-" + uuid.uuid4().hex[:10]
     started = time.monotonic()
     try:
@@ -520,13 +586,27 @@ async def v1_chat(request: CompletionRequest):
         else:
             result = await relay.chat_auto(
                 session_id,
-                prompt,
+                prompt_for_browser,
                 messages=msgs,
                 tools=request.tools,
                 tool_choice=request.tool_choice,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
             )
+            if (
+                result.get("status") == "ok"
+                and request.tools
+                and not result.get("tool_calls")
+            ):
+                valid_names = {
+                    t.get("function", {}).get("name", "")
+                    for t in request.tools
+                    if isinstance(t, dict)
+                }
+                parsed = parse_prompt_tool_calls(result.get("reply", ""), valid_names)
+                if parsed:
+                    result["tool_calls"] = parsed
+                    result["reply"] = ""
     finally:
         # Clean up ephemeral stateless API browser contexts immediately
         for key in [k for k in list(relay.sessions) if k[0].startswith(session_id)]:

@@ -13,6 +13,13 @@ from llm_live.classifier import (
 from llm_live.hf_pool import canonicalize_url
 from llm_live.openai_compat import Message, completion_payload, raw_messages, transcript
 from llm_live.relay import SitePool, health_key, spec_key
+from llm_live.tools_mcp import (
+    ToolRegistry,
+    augment_prompt_with_tools,
+    handle_mcp_server_rpc,
+    parse_prompt_tool_calls,
+    safe_eval_math,
+)
 
 
 def test_echo_and_gate_rejection():
@@ -113,3 +120,31 @@ def test_api_endpoint_keys_and_rate_limit_cooldown(tmp_path: Path):
     st = pool.health[sk]
     assert st["verified_live"] is True
     assert 0 < st["cooldown_until"] - time.time() <= 65
+
+
+def test_builtin_tools_and_prompt_bridge(tmp_path: Path):
+    assert safe_eval_math("17 + 25 * 2") == "67"
+    assert safe_eval_math("sqrt(144)") == "12.0"
+    reg = ToolRegistry(config_path=tmp_path / "mcp.json")
+    schemas = reg.openai_tools()
+    names = {s["function"]["name"] for s in schemas}
+    assert {"web_search", "fetch_url", "calculate", "get_time", "relay_status"} <= names
+    aug = augment_prompt_with_tools("What is 2+2?", schemas)
+    assert "calculate" in aug
+    tc = parse_prompt_tool_calls(
+        '```json\n{"tool_call": {"name": "calculate", "arguments": {"expression": "19*23"}}}\n```',
+        names,
+    )
+    assert tc and tc[0]["function"]["name"] == "calculate"
+    assert parse_prompt_tool_calls("Just a normal reply.", names) is None
+
+
+def test_mcp_server_rpc_initialize_and_list(tmp_path: Path):
+    import asyncio
+
+    reg = ToolRegistry(config_path=tmp_path / "mcp.json")
+    init = asyncio.run(handle_mcp_server_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, None, reg))
+    assert init["result"]["serverInfo"]["name"] == "guest-chat-live"
+    listed = asyncio.run(handle_mcp_server_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, None, reg))
+    tool_names = {t["name"] for t in listed["result"]["tools"]}
+    assert {"ask_llm", "relay_endpoints", "web_search"} <= tool_names
