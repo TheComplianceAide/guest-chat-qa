@@ -16,6 +16,7 @@ from llm_live.relay import (
     SitePool,
     _format_tool_calls_for_judge,
     _validate_tool_calls,
+    diverse_select,
     health_key,
     pick_best_async,
     spec_key,
@@ -191,3 +192,18 @@ def test_agent_query_similarity_dedup():
     # Truly distinct angle/short query must be accepted
     assert not is_too_similar_query("site:streamlit.app chatbot", history)
     assert not is_too_similar_query("chat with Gemma online", history)
+
+
+def test_diverse_select_spreads_across_provider_hosts():
+    from llm_live.relay import SiteSpec
+
+    specs = [
+        SiteSpec("OVH 1", "https://ovh.example/v1/chat/completions", 140, kind="api", model="m1"),
+        SiteSpec("OVH 2", "https://ovh.example/v1/chat/completions", 139, kind="api", model="m2"),
+        SiteSpec("OVH 3", "https://ovh.example/v1/chat/completions", 138, kind="api", model="m3"),
+        SiteSpec("Grex 1", "https://grex.example/v1/chat/completions", 137, kind="api", model="g1"),
+        SiteSpec("Kilo 1", "https://kilo.example/v1/chat/completions", 136, kind="api", model="k1"),
+    ]
+    picked = diverse_select(specs, 3)
+    hosts = {s.url for s in picked}
+    assert len(hosts) == 3

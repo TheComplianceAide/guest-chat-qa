@@ -107,6 +107,31 @@ def spec_key(spec: "SiteSpec") -> str:
     return health_key(spec.url, kind=spec.kind, model=spec.model)
 
 
+def diverse_select(specs: list["SiteSpec"], count: int) -> list["SiteSpec"]:
+    """Round-robin across distinct provider hosts so fanout never slams one host."""
+    if count <= 1 or len(specs) <= 1:
+        return specs[:count]
+    buckets: dict[str, list[SiteSpec]] = {}
+    order: list[str] = []
+    for s in specs:
+        host = urlsplit(s.url).netloc.lower()
+        if host not in buckets:
+            buckets[host] = []
+            order.append(host)
+        buckets[host].append(s)
+    picked: list[SiteSpec] = []
+    while len(picked) < count and order:
+        next_order = []
+        for host in order:
+            if len(picked) >= count:
+                break
+            picked.append(buckets[host].pop(0))
+            if buckets[host]:
+                next_order.append(host)
+        order = next_order
+    return picked
+
+
 @dataclass
 class SiteSpec:
     name: str
@@ -575,7 +600,7 @@ class RelayManager:
         """Route across the pool until a site returns a real LLM reply."""
         attempts = []
         started = time.monotonic()
-        for spec in self.pool.ordered(prefer_api=bool(tools))[:ATTEMPT_CAP]:
+        for spec in diverse_select(self.pool.ordered(prefer_api=bool(tools)), ATTEMPT_CAP):
             if time.monotonic() - started > TOTAL_BUDGET:
                 break
             attempt_started = time.monotonic()
@@ -638,7 +663,9 @@ class RelayManager:
         max_tokens: int | None = None,
     ):
         """Ask N endpoints in parallel and let the local classifier pick the best."""
-        candidates = self.pool.ordered(prefer_api=bool(tools))[: max(size, 1)]
+        candidates = diverse_select(
+            self.pool.ordered(prefer_api=bool(tools)), max(size, 1)
+        )
         started = time.monotonic()
         sem = asyncio.Semaphore(FANOUT_CONCURRENCY)
         valid_tool_names = {
