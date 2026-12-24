@@ -9,17 +9,53 @@ import aiohttp
 API = "https://huggingface.co/api/spaces"
 SEARCH_TERMS = (
     "llm chat",
+    "chat",
     "chatbot",
     "qwen chat",
+    "qwen",
+    "qwen2",
+    "qwen3",
     "llama chat",
+    "llama",
+    "llama-3",
     "mistral chat",
+    "mistral",
+    "mixtral",
     "gemma chat",
+    "gemma",
     "deepseek chat",
+    "deepseek",
     "ai assistant",
+    "assistant",
     "chat-ui",
     "openchat",
+    "phi",
+    "smollm",
+    "glm",
+    "yi",
+    "internlm",
+    "falcon",
+    "zephyr",
+    "hermes",
+    "olmo",
+    "granite",
+    "nemotron",
+    "tinyllama",
+    "vicuna",
+    "dolphin",
+    "gpt",
+    "ai chat",
+    "llm",
+    "rag chat",
+    "langchain chat",
+    "gradio chat",
+    "ollama",
+    "vllm",
+    "open-webui",
+    "tutor",
+    "copilot",
 )
-MAX_SPACES = 500
+MAX_SPACES = 4000
 NON_TEXT = re.compile(
     r"\b(tts|voice|speech|audio|whisper|music|video|flux|sdxl|diffusion|"
     r"image[-_ ]?gen|text[-_ ]?to[-_ ]?image|ocr|caption|chatterbox|asr|"
@@ -55,49 +91,58 @@ def canonicalize_url(url: str) -> str:
     return clean
 
 
-async def fetch_spaces() -> list[tuple[str, str]]:
+async def fetch_spaces(max_spaces: int = MAX_SPACES) -> list[tuple[str, str]]:
     """Return (name, runtime_url) pairs for RUNNING text-chat HF Spaces."""
     seen = {}
+    sem = asyncio.Semaphore(6)
+
+    async def fetch_one(http, term, sort):
+        async with sem:
+            try:
+                async with http.get(
+                    API,
+                    params=[
+                        ("search", term),
+                        ("limit", "250"),
+                        ("sort", sort),
+                        ("direction", "-1"),
+                        ("expand[]", "runtime"),
+                        ("expand[]", "subdomain"),
+                        ("expand[]", "sdk"),
+                    ],
+                    timeout=aiohttp.ClientTimeout(total=20),
+                ) as res:
+                    if res.status != 200:
+                        return []
+                    return await res.json()
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                return []
+
     async with aiohttp.ClientSession() as http:
-        for term in SEARCH_TERMS:
-            for sort in ("trendingScore", "likes"):
-                if len(seen) >= MAX_SPACES:
-                    break
-                try:
-                    async with http.get(
-                        API,
-                        params=[
-                            ("search", term),
-                            ("limit", "100"),
-                            ("sort", sort),
-                            ("direction", "-1"),
-                            ("expand[]", "runtime"),
-                            ("expand[]", "subdomain"),
-                            ("expand[]", "sdk"),
-                        ],
-                        timeout=aiohttp.ClientTimeout(total=20),
-                    ) as res:
-                        if res.status != 200:
-                            continue
-                        spaces = await res.json()
-                except (aiohttp.ClientError, asyncio.TimeoutError):
+        tasks = [
+            fetch_one(http, term, sort)
+            for term in SEARCH_TERMS
+            for sort in ("trendingScore", "likes", "lastModified")
+        ]
+        for batch in await asyncio.gather(*tasks):
+            for space in batch:
+                space_id = space.get("id", "")
+                if not space_id or space_id in seen:
                     continue
-                for space in spaces:
-                    space_id = space.get("id", "")
-                    if not space_id or space_id in seen:
-                        continue
-                    stage = (space.get("runtime") or {}).get("stage")
-                    if stage != "RUNNING":
-                        continue
-                    if space.get("sdk") not in ("gradio", "docker", "streamlit", None):
-                        continue
-                    if NON_TEXT.search(space_id):
-                        continue
-                    url = space_url(space_id, space.get("subdomain"))
-                    seen[space_id] = (
-                        space_id.split("/")[-1].replace("-", " ").replace("_", " ").title(),
-                        url,
-                    )
-                    if len(seen) >= MAX_SPACES:
-                        break
+                stage = (space.get("runtime") or {}).get("stage")
+                if stage != "RUNNING":
+                    continue
+                if space.get("sdk") not in ("gradio", "docker", "streamlit", None):
+                    continue
+                if NON_TEXT.search(space_id):
+                    continue
+                url = space_url(space_id, space.get("subdomain"))
+                seen[space_id] = (
+                    space_id.split("/")[-1].replace("-", " ").replace("_", " ").title(),
+                    url,
+                )
+                if len(seen) >= max_spaces:
+                    break
+            if len(seen) >= max_spaces:
+                break
     return list(seen.values())

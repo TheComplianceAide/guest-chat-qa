@@ -27,6 +27,7 @@ from guest_qa.sample import (
 )
 
 from .sites import CURATED, KNOWN_HOSTS
+from .api_backends import call_api_endpoint
 from .hf_pool import canonicalize_url
 from .classifier import (
     PROBE_PROMPT,
@@ -82,11 +83,13 @@ def now():
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
-def health_key(url: str) -> str:
+def health_key(url: str, *, kind: str = "browser", model: str = "") -> str:
     """Stable per-endpoint key so multi-app domains do not collide."""
     canon = canonicalize_url(url) or url
     parts = urlsplit(canon)
     host = parts.netloc.lower()
+    if kind == "api":
+        return f"api:{host}:{model}"
     path = (parts.path or "/").rstrip("/")
     if path and host in {
         "huggingface.co",
@@ -100,11 +103,19 @@ def health_key(url: str) -> str:
     return host
 
 
+def spec_key(spec: "SiteSpec") -> str:
+    return health_key(spec.url, kind=spec.kind, model=spec.model)
+
+
 @dataclass
 class SiteSpec:
     name: str
     url: str
     quality: int = 50
+    kind: str = "browser"  # "browser" | "api"
+    model: str = ""
+    api_key: str = ""
+    api_key_env: str = ""
 
 
 class ChatSession:
@@ -332,13 +343,28 @@ class SitePool:
     def _load(self):
         if self.path.exists():
             data = json.loads(self.path.read_text())
-            seen_urls = set()
+            seen_keys = set()
             for s in data.get("specs", []):
-                canon = canonicalize_url(s["url"])
-                if not canon or canon in seen_urls:
+                kind = s.get("kind", "browser")
+                model = s.get("model", "")
+                url = s["url"].strip() if kind == "api" else canonicalize_url(s["url"])
+                if not url:
                     continue
-                seen_urls.add(canon)
-                self.specs.append(SiteSpec(s["name"], canon, s.get("quality", 50)))
+                key = (kind, url, model)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                self.specs.append(
+                    SiteSpec(
+                        s["name"],
+                        url,
+                        s.get("quality", 50),
+                        kind=kind,
+                        model=model,
+                        api_key=s.get("api_key", ""),
+                        api_key_env=s.get("api_key_env", ""),
+                    )
+                )
             self.health = data.get("health", {})
         # Drop legacy monotonic cooldowns (< 1e9) and clamp future ones to epoch time.
         now_epoch = time.time()
@@ -348,19 +374,26 @@ class SitePool:
                 state.pop("cooldown_until", None)
         # Drop legacy shared huggingface.co poison entry if present
         self.health.pop("huggingface.co", None)
-        known_urls = {s.url for s in self.specs}
+        known_urls = {s.url for s in self.specs if s.kind == "browser"}
         for i, (name, url) in enumerate(CURATED):
             canon = canonicalize_url(url) or url
             if canon not in known_urls:
                 known_urls.add(canon)
-                self.specs.append(SiteSpec(name, canon, quality=100 - i))
+                self.specs.append(SiteSpec(name, canon, quality=max(40, 100 - i)))
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        serialized = []
+        for s in self.specs:
+            d = dict(s.__dict__)
+            # Never persist secret env keys into pool.json
+            if d.get("api_key_env"):
+                d["api_key"] = ""
+            serialized.append(d)
         self.path.write_text(
             json.dumps(
                 {
-                    "specs": [s.__dict__ for s in self.specs],
+                    "specs": serialized,
                     "health": self.health,
                 },
                 indent=1,
@@ -370,16 +403,50 @@ class SitePool:
 
     def add(self, name: str, url: str, quality: int = 20):
         canon = canonicalize_url(url)
-        if not canon or any(s.url == canon for s in self.specs):
+        if not canon or any(s.kind == "browser" and s.url == canon for s in self.specs):
             return False
         self.specs.append(SiteSpec(name, canon, quality))
         return True
 
-    def ordered(self):
+    def add_api(
+        self,
+        name: str,
+        url: str,
+        model: str,
+        *,
+        api_key: str = "",
+        api_key_env: str = "",
+        quality: int = 135,
+    ):
+        url = (url or "").strip()
+        model = (model or "").strip()
+        if not url.startswith(("http://", "https://")) or not model:
+            return False
+        for existing in self.specs:
+            if existing.kind == "api" and existing.url == url and existing.model == model:
+                if api_key and not existing.api_key:
+                    existing.api_key = api_key
+                if api_key_env and not existing.api_key_env:
+                    existing.api_key_env = api_key_env
+                return False
+        self.specs.append(
+            SiteSpec(
+                name=name,
+                url=url,
+                quality=quality,
+                kind="api",
+                model=model,
+                api_key=api_key,
+                api_key_env=api_key_env,
+            )
+        )
+        return True
+
+    def ordered(self, *, prefer_api: bool = False):
         now_epoch = time.time()
         scored = []
         for spec in self.specs:
-            host = health_key(spec.url)
+            host = spec_key(spec)
             state = self.health.get(host, {})
             if state.get("cooldown_until", 0) > now_epoch:
                 continue
@@ -387,16 +454,17 @@ class SitePool:
             verified = bool(state.get("verified_live"))
             latency = state.get("latency") or 30.0
             successes = state.get("success_count", 0)
+            api_bias = 0 if (not prefer_api or spec.kind == "api") else 1
             if verified and fails == 0:
-                key = (0, latency, -successes, -spec.quality)
+                key = (api_bias, 0, latency, -successes, -spec.quality)
             elif verified and fails == 1:
-                key = (1, latency, -successes, -spec.quality)
+                key = (api_bias, 1, latency, -successes, -spec.quality)
             elif fails == 0 and spec.quality >= 50:
-                key = (2, -spec.quality, 0, 0)
+                key = (api_bias, 2, -spec.quality, 0, 0)
             elif fails == 0:
-                key = (3, -spec.quality, 0, 0)
+                key = (api_bias, 3, -spec.quality, 0, 0)
             else:
-                key = (4, fails, -spec.quality, 0)
+                key = (api_bias, 4, fails, -spec.quality, 0)
             scored.append((key, spec))
         return [s for _, s in sorted(scored, key=lambda p: p[0])]
 
@@ -404,24 +472,36 @@ class SitePool:
         now_epoch = time.time()
         return [
             s for s in self.ordered()
-            if self.health.get(health_key(s.url), {}).get("verified_live")
-            and self.health.get(health_key(s.url), {}).get("cooldown_until", 0) <= now_epoch
+            if self.health.get(spec_key(s), {}).get("verified_live")
+            and self.health.get(spec_key(s), {}).get("cooldown_until", 0) <= now_epoch
         ]
 
-    def record(self, url: str, ok: bool):
-        host = health_key(url)
+    def record(self, url: str, ok: bool, *, key: str | None = None, short_cooldown: bool = False):
+        host = key or health_key(url)
         state = self.health.setdefault(host, {"fail_count": 0})
         if ok:
             state["fail_count"] = 0
             state["success_count"] = state.get("success_count", 0) + 1
             state.pop("cooldown_until", None)
         else:
-            state["fail_count"] = state.get("fail_count", 0) + 1
-            if state["fail_count"] >= 2:
-                state["cooldown_until"] = time.time() + COOLDOWN
+            if short_cooldown:
+                # Rate-limit (429/402): cool briefly without destroying verified_live
+                state["cooldown_until"] = time.time() + 60.0
+            else:
+                state["fail_count"] = state.get("fail_count", 0) + 1
+                if state["fail_count"] >= 2:
+                    state["cooldown_until"] = time.time() + COOLDOWN
 
-    def mark_live(self, url: str, latency: float, *, verified: bool = False, sample: str = ""):
-        host = health_key(url)
+    def mark_live(
+        self,
+        url: str,
+        latency: float,
+        *,
+        key: str | None = None,
+        verified: bool = False,
+        sample: str = "",
+    ):
+        host = key or health_key(url)
         state = self.health.setdefault(host, {"fail_count": 0})
         state["last_live_at"] = now()
         state["last_status"] = "ok"
@@ -432,15 +512,15 @@ class SitePool:
         if sample:
             state["probe_sample"] = sample[:140]
 
-    def mark_dead(self, url: str, status: str):
-        host = health_key(url)
+    def mark_dead(self, url: str, status: str, *, key: str | None = None):
+        host = key or health_key(url)
         state = self.health.setdefault(host, {"fail_count": 0})
         state["last_status"] = status
         if state.get("fail_count", 0) >= 3:
             state["verified_live"] = False
 
-    def mark_context(self, url: str, context_chars: int, composer_limit=None):
-        host = health_key(url)
+    def mark_context(self, url: str, context_chars: int, composer_limit=None, *, key: str | None = None):
+        host = key or health_key(url)
         state = self.health.setdefault(host, {"fail_count": 0})
         state["context_chars"] = context_chars
         if composer_limit:
@@ -481,18 +561,40 @@ class RelayManager:
         if self.playwright:
             await self.playwright.stop()
 
-    async def chat_auto(self, session_id: str, message: str) -> dict:
+    async def chat_auto(
+        self,
+        session_id: str,
+        message: str,
+        *,
+        messages: list[dict] | None = None,
+        tools: list | None = None,
+        tool_choice=None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> dict:
         """Route across the pool until a site returns a real LLM reply."""
         attempts = []
         started = time.monotonic()
-        for spec in self.pool.ordered()[:ATTEMPT_CAP]:
+        for spec in self.pool.ordered(prefer_api=bool(tools))[:ATTEMPT_CAP]:
             if time.monotonic() - started > TOTAL_BUDGET:
                 break
             attempt_started = time.monotonic()
-            result = await self._try(spec, session_id, message)
+            result = await self._try(
+                spec,
+                session_id,
+                message,
+                messages=messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
             latency = round(time.monotonic() - attempt_started, 1)
             reply = clean_reply(result.get("reply", ""), message)
-            passed = result["status"] == "ok" and await self.gate.acheck(reply, message)
+            has_tools = bool(result.get("tool_calls"))
+            passed = result["status"] == "ok" and (
+                has_tools or await self.gate.acheck(reply, message)
+            )
             status = "ok" if passed else (
                 "gate_rejected" if result["status"] == "ok" else result["status"]
             )
@@ -500,23 +602,39 @@ class RelayManager:
                 {"site": spec.name, "url": spec.url, "status": status,
                  "seconds": latency}
             )
+            sk = spec_key(spec)
             if passed:
-                self.pool.record(spec.url, True)
-                self.pool.mark_live(spec.url, latency, verified=True)
+                self.pool.record(spec.url, True, key=sk)
+                self.pool.mark_live(spec.url, latency, key=sk, verified=True)
                 self.pool.save()
                 return {
                     "status": "ok",
                     "reply": reply,
+                    "tool_calls": result.get("tool_calls"),
                     "site": spec.name,
                     "attempts": attempts,
                     "at": now(),
                 }
-            self.pool.record(spec.url, False)
-            self.pool.mark_dead(spec.url, status)
+            self.pool.record(
+                spec.url,
+                False,
+                key=sk,
+                short_cooldown=status.startswith("rate_limit_"),
+            )
+            self.pool.mark_dead(spec.url, status, key=sk)
         self.pool.save()
         return {"status": "all_failed", "attempts": attempts, "at": now()}
 
-    async def chat_fanout(self, session_id: str, message: str, size: int = 10):
+    async def chat_fanout(
+        self,
+        session_id: str,
+        message: str,
+        size: int = 10,
+        *,
+        messages: list[dict] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ):
         """Ask several endpoints the same question; return the best answer."""
         candidates = self.pool.ordered()[: max(size, 1)]
         started = time.monotonic()
@@ -525,7 +643,14 @@ class RelayManager:
         async def run_one(spec):
             async with sem:
                 t0 = time.monotonic()
-                res = await self._try(spec, f"{session_id}-f", message)
+                res = await self._try(
+                    spec,
+                    f"{session_id}-f",
+                    message,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
                 return res, round(time.monotonic() - t0, 1)
 
         results = await asyncio.gather(
@@ -539,15 +664,21 @@ class RelayManager:
             else:
                 res, latency = result
                 status, reply = res["status"], clean_reply(res.get("reply", ""), message)
+            sk = spec_key(spec)
             if status == "ok" and await self.gate.acheck(reply, message):
                 answers.append({"site": spec.name, "reply": reply})
-                self.pool.record(spec.url, True)
-                self.pool.mark_live(spec.url, latency, verified=True)
+                self.pool.record(spec.url, True, key=sk)
+                self.pool.mark_live(spec.url, latency, key=sk, verified=True)
             else:
                 eff_status = "gate_rejected" if status == "ok" else status
                 attempts.append({"site": spec.name, "status": eff_status})
-                self.pool.record(spec.url, False)
-                self.pool.mark_dead(spec.url, eff_status)
+                self.pool.record(
+                    spec.url,
+                    False,
+                    key=sk,
+                    short_cooldown=eff_status.startswith("rate_limit_"),
+                )
+                self.pool.mark_dead(spec.url, eff_status, key=sk)
         self.pool.save()
         if not answers:
             return {"status": "all_failed", "attempts": attempts, "at": now()}
@@ -563,6 +694,39 @@ class RelayManager:
 
     async def probe(self, spec):
         """Ground-truth freshness probe: must answer Paris + 42 cleanly."""
+        sk = spec_key(spec)
+        if spec.kind == "api":
+            res = await call_api_endpoint(
+                spec.url,
+                spec.model,
+                [{"role": "user", "content": PROBE_PROMPT}],
+                api_key=spec.api_key,
+                api_key_env=spec.api_key_env,
+                max_tokens=100,
+                timeout=22.0,
+            )
+            reply = clean_reply(res.get("reply", ""), PROBE_PROMPT)
+            ok = (
+                res.get("status") == "ok"
+                and verify_probe_reply(reply)
+                and await self.gate.acheck(reply, PROBE_PROMPT)
+            )
+            if ok:
+                self.pool.record(spec.url, True, key=sk)
+                self.pool.mark_live(
+                    spec.url, res.get("latency", 1.0), key=sk, verified=True, sample=reply
+                )
+            else:
+                status = "probe_mismatch" if res.get("status") == "ok" else res.get("status", "api_error")
+                self.pool.record(
+                    spec.url,
+                    False,
+                    key=sk,
+                    short_cooldown=status.startswith("rate_limit_"),
+                )
+                self.pool.mark_dead(spec.url, status, key=sk)
+            return ok
+
         session = ChatSession(self.browser, spec, self.run_root)
         t0 = time.monotonic()
 
@@ -577,16 +741,16 @@ class RelayManager:
         try:
             static_limit, result = await asyncio.wait_for(_run(), timeout=55.0)
         except RelayError as exc:
-            self.pool.record(spec.url, False)
-            self.pool.mark_dead(spec.url, str(exc))
+            self.pool.record(spec.url, False, key=sk)
+            self.pool.mark_dead(spec.url, str(exc), key=sk)
             return False
         except asyncio.TimeoutError:
-            self.pool.record(spec.url, False)
-            self.pool.mark_dead(spec.url, "probe_timeout")
+            self.pool.record(spec.url, False, key=sk)
+            self.pool.mark_dead(spec.url, "probe_timeout", key=sk)
             return False
         except (BrowserError, BrowserTimeout):
-            self.pool.record(spec.url, False)
-            self.pool.mark_dead(spec.url, "browser_error")
+            self.pool.record(spec.url, False, key=sk)
+            self.pool.mark_dead(spec.url, "browser_error", key=sk)
             return False
         finally:
             await session.close()
@@ -598,14 +762,14 @@ class RelayManager:
             and await self.gate.acheck(reply, PROBE_PROMPT)
         )
         if ok:
-            self.pool.record(spec.url, True)
-            self.pool.mark_live(spec.url, latency, verified=True, sample=reply)
+            self.pool.record(spec.url, True, key=sk)
+            self.pool.mark_live(spec.url, latency, key=sk, verified=True, sample=reply)
             if static_limit:
-                self.pool.mark_context(spec.url, 0, static_limit)
+                self.pool.mark_context(spec.url, 0, static_limit, key=sk)
         else:
             status = "probe_mismatch" if result["status"] == "ok" else result["status"]
-            self.pool.record(spec.url, False)
-            self.pool.mark_dead(spec.url, status)
+            self.pool.record(spec.url, False, key=sk)
+            self.pool.mark_dead(spec.url, status, key=sk)
         return ok
 
     async def sweep(self, count: int = 200, concurrency: int = 8, progress=None):
@@ -614,7 +778,7 @@ class RelayManager:
         seen = set()
         ranked_specs = sorted(self.pool.specs, key=lambda s: -s.quality)
         for spec in ranked_specs:
-            hk = health_key(spec.url)
+            hk = spec_key(spec)
             if hk in seen:
                 continue
             state = self.pool.health.get(hk, {})
@@ -642,9 +806,10 @@ class RelayManager:
 
         async def handle(spec):
             async with sem:
-                if not await http_alive(spec.url):
-                    self.pool.record(spec.url, False)
-                    self.pool.mark_dead(spec.url, "http_dead")
+                if spec.kind != "api" and not await http_alive(spec.url):
+                    sk = spec_key(spec)
+                    self.pool.record(spec.url, False, key=sk)
+                    self.pool.mark_dead(spec.url, "http_dead", key=sk)
                     stats["http_dead"] += 1
                     return
                 try:
@@ -706,7 +871,31 @@ class RelayManager:
             "composer_limit": static_limit,
         }
 
-    async def _try(self, spec, session_id, message):
+    async def _try(
+        self,
+        spec,
+        session_id,
+        message,
+        *,
+        messages: list[dict] | None = None,
+        tools: list | None = None,
+        tool_choice=None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ):
+        if spec.kind == "api":
+            return await call_api_endpoint(
+                spec.url,
+                spec.model,
+                messages or [{"role": "user", "content": message}],
+                api_key=spec.api_key,
+                api_key_env=spec.api_key_env,
+                tools=tools,
+                tool_choice=tool_choice,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=40.0,
+            )
         key = (session_id, spec.url)
         session = self.sessions.get(key)
         fresh = session is None

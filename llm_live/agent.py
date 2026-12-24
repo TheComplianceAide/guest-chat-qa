@@ -17,7 +17,7 @@ from searcher import Searcher
 from url_filter import URLFilter
 
 from .hf_pool import canonicalize_url, fetch_spaces
-from .relay import SiteSpec, health_key
+from .relay import SiteSpec, spec_key
 
 EXTRA_SEEDS_QUERIES = [
     '"free AI chat" "no sign up" -blog -review -top -best',
@@ -232,7 +232,7 @@ class AgentEngine:
         if self.relay and self.pool:
             untested = [
                 s for s in self.pool.specs
-                if not self.pool.health.get(health_key(s.url), {}).get("last_status")
+                if not self.pool.health.get(spec_key(s), {}).get("last_status")
             ]
             # Prefer newly added HF Spaces + higher quality untested seeds
             untested.sort(key=lambda s: -s.quality)

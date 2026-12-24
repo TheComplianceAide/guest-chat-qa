@@ -22,6 +22,10 @@ td a { color: var(--text); }
 .btn.active { border-color: var(--accent); color: var(--accent); background: #222d26; }
 .btn:disabled { opacity: .5; cursor: wait; }
 .tabs { display: flex; gap: 6px; }
+.add-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); margin: 12px 0; }
+.add-form input { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 12px; }
+.tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+.tag.api { border-color: #3a5d48; color: var(--accent); }
 </style>
 </head>
 <body>
@@ -40,6 +44,7 @@ td a { color: var(--text); }
     <div class="tabs" id="filters">
       <button class="btn active" data-filter="all">All</button>
       <button class="btn" data-filter="live">Verified live</button>
+      <button class="btn" data-filter="api">Free APIs</button>
       <button class="btn" data-filter="untested">Untested</button>
       <button class="btn" data-filter="failed">Failed</button>
     </div>
@@ -50,8 +55,16 @@ td a { color: var(--text); }
     <button class="btn" id="discover">Discover sites</button>
     <button class="btn" id="refresh">Refresh</button>
   </div>
+  <form class="add-form" id="custom-form">
+    <input id="c-name" placeholder="Name (e.g. Groq Llama)" style="width:150px" required>
+    <input id="c-url" placeholder="OpenAI URL (.../v1/chat/completions)" style="flex:1;min-width:220px" required>
+    <input id="c-model" placeholder="Model id" style="width:160px" required>
+    <input id="c-key" type="password" placeholder="API key (optional)" style="width:140px">
+    <button class="btn" type="submit" id="c-add">Add & probe API</button>
+    <span class="stats" id="c-note"></span>
+  </form>
   <table>
-    <thead><tr><th>Endpoint</th><th>Host</th><th>Status</th><th>Last live</th><th>Latency</th><th>Context</th><th>Fails</th></tr></thead>
+    <thead><tr><th>Endpoint</th><th>Type</th><th>Host</th><th>Status</th><th>Last live</th><th>Latency</th><th>Context</th><th>Fails</th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
 </div>
@@ -73,13 +86,18 @@ async function load() {
     fetch(`/api/endpoints?filter=${currentFilter}`).then(r => r.json()),
     fetch("/api/pool").then(r => r.json())
   ]);
-  $("stats").textContent = `${pool.verified_live || 0} verified live / ${pool.healthy} ready / ${pool.total} total`;
+  $("stats").textContent = `${pool.verified_live || 0} verified live (${pool.api_live || 0} API) / ${pool.healthy} ready / ${pool.total} total`;
   const rows = $("rows");
   rows.textContent = "";
   for (const e of ep.endpoints) {
     const tr = document.createElement("tr");
     const tdName = document.createElement("td");
     tdName.textContent = e.name;
+    const tdKind = document.createElement("td");
+    const tag = document.createElement("span");
+    tag.className = "tag " + (e.kind === "api" ? "api" : "");
+    tag.textContent = e.kind === "api" ? "API" : "browser";
+    tdKind.append(tag);
     const tdHost = document.createElement("td");
     const a = document.createElement("a");
     a.href = e.url; a.target = "_blank"; a.rel = "noopener";
@@ -97,7 +115,7 @@ async function load() {
     tdCtx.textContent = e.context_chars ? `${e.context_chars} ch` : (e.composer_limit ? `cap ${e.composer_limit}` : "-");
     const tdFails = document.createElement("td");
     tdFails.textContent = `${e.fail_count}${e.cooling ? " (cooling)" : ""}`;
-    tr.append(tdName, tdHost, tdStatus, tdLive, tdLat, tdCtx, tdFails);
+    tr.append(tdName, tdKind, tdHost, tdStatus, tdLive, tdLat, tdCtx, tdFails);
     rows.append(tr);
   }
 }
@@ -106,6 +124,26 @@ async function post(path, body) {
   return res.json();
 }
 $("refresh").onclick = load;
+$("custom-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  $("c-add").disabled = true;
+  $("c-note").textContent = "Probing...";
+  try {
+    const r = await post("/api/endpoints/custom", {
+      name: $("c-name").value,
+      url: $("c-url").value,
+      model: $("c-model").value,
+      api_key: $("c-key").value,
+    });
+    $("c-note").textContent = r.verified_live ? "Added & verified live" : "Added (probe failed)";
+    $("custom-form").reset();
+    await load();
+  } catch (err) {
+    $("c-note").textContent = "Error: " + err.message;
+  } finally {
+    $("c-add").disabled = false;
+  }
+};
 $("probe").onclick = async (e) => {
   e.target.disabled = true; e.target.textContent = "Probing...";
   try { const r = await post("/api/probe", {count: 6}); e.target.textContent = `Probed ${r.probed} (${r.ok} ok)`; }

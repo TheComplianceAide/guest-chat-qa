@@ -19,13 +19,16 @@ from database import Database
 from detector import Detector
 from searcher import Searcher
 
+from .api_backends import discover_free_api_endpoints, save_custom_endpoint
+from .github_pool import fetch_github_demos
 from .hf_pool import canonicalize_url, fetch_spaces
-from .relay import RelayManager, health_key
+from .relay import RelayManager, spec_key
 from .agent import AgentEngine
 from .openai_compat import (
     CompletionRequest,
     chunk_payload,
     completion_payload,
+    raw_messages,
     sse,
     transcript,
 )
@@ -56,8 +59,42 @@ class DiscoverRequest(BaseModel):
 
 
 async def build_pool():
-    """Merge curated sites, HF Spaces demos and previously discovered bots."""
+    """Merge free HTTP APIs, curated sites, CSV, HF Spaces, GitHub demos & DB."""
     before = len(relay.pool.specs)
+    # 1. Free HTTP API endpoints (zero-key public + local Ollama/LM Studio + env-keyed + custom)
+    try:
+        api_items = await discover_free_api_endpoints()
+        for item in api_items:
+            relay.pool.add_api(
+                item["name"],
+                item["url"],
+                item["model"],
+                api_key=item.get("api_key", ""),
+                api_key_env=item.get("api_key_env", ""),
+                quality=item.get("quality", 135),
+            )
+        relay.pool.save()
+        # Fast-probe unverified API endpoints immediately (~5-10s in parallel)
+        api_specs = [
+            s for s in relay.pool.specs
+            if s.kind == "api" and not relay.pool.health.get(spec_key(s), {}).get("verified_live")
+        ][:35]
+        sem = asyncio.Semaphore(6)
+
+        async def _probe_api(spec):
+            async with sem:
+                try:
+                    await relay.probe(spec)
+                except Exception:
+                    pass
+
+        if api_specs:
+            await asyncio.gather(*(_probe_api(s) for s in api_specs))
+            relay.pool.save()
+    except Exception:
+        pass
+
+    # 2. CSV catalog (3,303 listings)
     csv_path = Path("data/All-listings.csv")
     if csv_path.exists():
         with csv_path.open(encoding="utf-8-sig") as handle:
@@ -67,10 +104,23 @@ async def build_pool():
                 if url:
                     q = 15 if row.get("listing_type") == "Vendor listing" else 10
                     relay.pool.add(name, url, quality=q)
-    for name, url in await fetch_spaces():
-        relay.pool.add(name, url, quality=25)
+
+    # 3. Deep RUNNING Hugging Face Spaces + GitHub live demos in parallel
+    hf_res, gh_res = await asyncio.gather(
+        fetch_spaces(),
+        fetch_github_demos(),
+        return_exceptions=True,
+    )
+    if isinstance(hf_res, list):
+        for name, url in hf_res:
+            relay.pool.add(name, url, quality=25)
+    if isinstance(gh_res, list):
+        for name, url in gh_res:
+            relay.pool.add(name, url, quality=20)
+
+    # 4. Discovered SQLite chatbots
     db = Database()
-    for bot in db.get_all_chatbots()[:300]:
+    for bot in db.get_all_chatbots()[:500]:
         relay.pool.add(bot.name or bot.url, bot.url, quality=15)
     if len(relay.pool.specs) != before:
         relay.pool.save()
@@ -101,11 +151,51 @@ def index():
 
 @app.get("/api/pool")
 def pool():
+    verified = relay.pool.verified_live()
     return {
         "total": len(relay.pool.specs),
         "healthy": len(relay.pool.ordered()),
-        "verified_live": len(relay.pool.verified_live()),
+        "verified_live": len(verified),
+        "api_total": sum(1 for s in relay.pool.specs if s.kind == "api"),
+        "api_live": sum(1 for s in verified if s.kind == "api"),
     }
+
+
+class CustomEndpointRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    url: str = Field(min_length=8, max_length=300)
+    model: str = Field(min_length=1, max_length=120)
+    api_key: str = ""
+    quality: int = Field(default=170, ge=1, le=200)
+
+
+@app.post("/api/endpoints/custom")
+async def add_custom_endpoint(request: CustomEndpointRequest):
+    url = request.url.strip()
+    if not url.endswith("/chat/completions") and url.endswith("/v1"):
+        url = url + "/chat/completions"
+    entry = {
+        "name": request.name.strip(),
+        "url": url,
+        "model": request.model.strip(),
+        "api_key": request.api_key.strip(),
+        "quality": request.quality,
+    }
+    save_custom_endpoint(entry)
+    relay.pool.add_api(
+        entry["name"],
+        entry["url"],
+        entry["model"],
+        api_key=entry["api_key"],
+        quality=entry["quality"],
+    )
+    spec = next(
+        (s for s in relay.pool.specs if s.kind == "api" and s.url == entry["url"] and s.model == entry["model"]),
+        None,
+    )
+    ok = await relay.probe(spec) if spec else False
+    relay.pool.save()
+    return {"added": True, "verified_live": ok, "name": entry["name"]}
 
 
 class ProbeRequest(BaseModel):
@@ -207,12 +297,14 @@ def endpoints(filter: str = "all"):
     now_epoch = time.time()
     rows = []
     for spec in relay.pool.specs:
-        hk = health_key(spec.url)
+        hk = spec_key(spec)
         state = relay.pool.health.get(hk, {})
         verified = bool(state.get("verified_live"))
         status = state.get("last_status")
         cooling = state.get("cooldown_until", 0) > now_epoch
         if filter == "live" and not verified:
+            continue
+        if filter == "api" and spec.kind != "api":
             continue
         if filter == "untested" and status is not None:
             continue
@@ -222,6 +314,8 @@ def endpoints(filter: str = "all"):
             {
                 "name": spec.name,
                 "url": spec.url,
+                "kind": spec.kind,
+                "model": spec.model,
                 "quality": spec.quality,
                 "verified_live": verified,
                 "last_live_at": state.get("last_live_at"),
@@ -289,7 +383,7 @@ async def gardener():
             candidates = [
                 s
                 for s in relay.pool.ordered()
-                if not relay.pool.health.get(health_key(s.url), {}).get(
+                if not relay.pool.health.get(spec_key(s), {}).get(
                     "last_status"
                 )
             ]
@@ -297,7 +391,7 @@ async def gardener():
                 oldest = sorted(
                     relay.pool.specs,
                     key=lambda s: relay.pool.health.get(
-                        health_key(s.url), {}
+                        spec_key(s), {}
                     ).get("last_live_at", ""),
                 )
                 candidates = oldest
@@ -312,10 +406,11 @@ async def gardener():
             before = len(relay.pool.specs)
             relay.pool.specs = [
                 s for s in relay.pool.specs
-                if relay.pool.health.get(health_key(s.url), {}).get(
+                if relay.pool.health.get(spec_key(s), {}).get(
                     "fail_count", 0
                 ) < PRUNE_FAILS
                 or s.quality >= 50
+                or s.kind == "api"
             ]
             if len(relay.pool.specs) != before:
                 relay.pool.save()
@@ -403,6 +498,7 @@ async def v1_chat(request: CompletionRequest):
     prompt = transcript(request.messages)
     if not prompt:
         raise HTTPException(400, "messages must not be empty")
+    msgs = raw_messages(request.messages)
     session_id = "api-" + uuid.uuid4().hex[:10]
     started = time.monotonic()
     try:
@@ -413,9 +509,24 @@ async def v1_chat(request: CompletionRequest):
                     size = max(1, min(50, int(request.model.split("-")[-1])))
                 except ValueError:
                     pass
-            result = await relay.chat_fanout(session_id, prompt, size=size)
+            result = await relay.chat_fanout(
+                session_id,
+                prompt,
+                size=size,
+                messages=msgs,
+                temperature=request.temperature,
+                max_tokens=request.max_tokens,
+            )
         else:
-            result = await relay.chat_auto(session_id, prompt)
+            result = await relay.chat_auto(
+                session_id,
+                prompt,
+                messages=msgs,
+                tools=request.tools,
+                tool_choice=request.tool_choice,
+                temperature=request.temperature,
+                max_tokens=request.max_tokens,
+            )
     finally:
         # Clean up ephemeral stateless API browser contexts immediately
         for key in [k for k in list(relay.sessions) if k[0].startswith(session_id)]:
@@ -428,13 +539,30 @@ async def v1_chat(request: CompletionRequest):
                                          "attempts": result.get("attempts", [])})
     if request.stream:
         async def gen():
-            words = result["reply"].split(" ")
-            for i in range(0, len(words), 3):
-                yield sse(chunk_payload(request.model, " ".join(words[i:i+3]) + " "))
-            yield sse(chunk_payload(request.model, "", finish="stop"))
+            tcs = result.get("tool_calls")
+            text = result.get("reply") or ""
+            yield sse(chunk_payload(request.model, "", role="assistant"))
+            if text:
+                words = text.split(" ")
+                for i in range(0, len(words), 3):
+                    chunk = " ".join(words[i : i + 3])
+                    if i + 3 < len(words):
+                        chunk += " "
+                    yield sse(chunk_payload(request.model, chunk))
+            if tcs:
+                yield sse(chunk_payload(request.model, "", tool_calls=tcs))
+                yield sse(chunk_payload(request.model, "", finish="tool_calls"))
+            else:
+                yield sse(chunk_payload(request.model, "", finish="stop"))
             yield "data: [DONE]\n\n"
         return StreamingResponse(gen(), media_type="text/event-stream")
-    return completion_payload(request.model, result["reply"], seconds, result["site"])
+    return completion_payload(
+        request.model,
+        result.get("reply", ""),
+        seconds,
+        result["site"],
+        tool_calls=result.get("tool_calls"),
+    )
 
 
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

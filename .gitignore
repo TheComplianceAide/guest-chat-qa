@@ -69,3 +69,4 @@ llm-live-runs/
 llm_live/pool.json
 .venv/
 llm_live/agent_log.jsonl
+llm_live/custom_endpoints.json

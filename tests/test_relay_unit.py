@@ -11,8 +11,8 @@ from llm_live.classifier import (
     verify_probe_reply,
 )
 from llm_live.hf_pool import canonicalize_url
-from llm_live.openai_compat import Message, transcript
-from llm_live.relay import SitePool, health_key
+from llm_live.openai_compat import Message, completion_payload, raw_messages, transcript
+from llm_live.relay import SitePool, health_key, spec_key
 
 
 def test_echo_and_gate_rejection():
@@ -90,3 +90,26 @@ def test_openai_list_content_transcript():
     t = transcript(msgs)
     assert "Be concise." in t
     assert "What is 2+2?" in t
+    raw = raw_messages(msgs)
+    assert raw[1] == {"role": "user", "content": "What is 2+2?"}
+    tc = [{"id": "call_1", "type": "function", "function": {"name": "run_shell", "arguments": "{}"}}]
+    payload = completion_payload("guest-auto", "", 1.2, "Kilo", tool_calls=tc)
+    assert payload["choices"][0]["finish_reason"] == "tool_calls"
+    assert payload["choices"][0]["message"]["tool_calls"] == tc
+
+
+def test_api_endpoint_keys_and_rate_limit_cooldown(tmp_path: Path):
+    pool = SitePool(tmp_path / "pool.json")
+    assert pool.add_api("OVH A", "https://oai.example.com/v1/chat/completions", "model-a", quality=140)
+    assert pool.add_api("OVH B", "https://oai.example.com/v1/chat/completions", "model-b", quality=139)
+    apis = [s for s in pool.specs if s.kind == "api"]
+    assert len(apis) == 2
+    assert spec_key(apis[0]) != spec_key(apis[1])
+    # Rate limit gives short 60s cooldown without wiping verified_live
+    sk = spec_key(apis[0])
+    pool.record(apis[0].url, True, key=sk)
+    pool.mark_live(apis[0].url, 2.1, key=sk, verified=True)
+    pool.record(apis[0].url, False, key=sk, short_cooldown=True)
+    st = pool.health[sk]
+    assert st["verified_live"] is True
+    assert 0 < st["cooldown_until"] - time.time() <= 65
