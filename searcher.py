@@ -240,26 +240,29 @@ class Searcher:
 
     def _do_search(self, query: str, max_results: int) -> list[SearchResult]:
         """Synchronous search operation (runs in thread pool)."""
-        try:
-            with DDGS() as ddgs:
-                raw_results = list(ddgs.text(
-                    query,
-                    max_results=max_results,
-                ))
-
+        for backend in ("yahoo", "duckduckgo", "auto"):
+            try:
+                with DDGS() as ddgs:
+                    raw_results = list(ddgs.text(
+                        query,
+                        max_results=max_results,
+                        backend=backend,
+                    ))
+            except Exception:
+                continue
             results = []
             for r in raw_results:
+                url = (r.get("href") or r.get("link") or "").strip()
+                if not url.startswith(("http://", "https://")):
+                    continue
                 results.append(SearchResult(
                     title=r.get("title", ""),
-                    url=r.get("href", r.get("link", "")),
+                    url=url,
                     body=r.get("body", ""),
                 ))
-
-            return results
-
-        except Exception as e:
-            print(f"Search error for '{query}': {e}")
-            return []
+            if results:
+                return results
+        return []
 
     async def search_multiple(
         self,

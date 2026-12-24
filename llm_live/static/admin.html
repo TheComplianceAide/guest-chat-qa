@@ -19,15 +19,30 @@ td a { color: var(--text); }
 .cool { color: var(--muted); }
 .btn { border: 1px solid var(--line); background: none; color: var(--text); font: inherit; font-size: 12px; padding: 7px 12px; border-radius: 6px; cursor: pointer; }
 .btn:hover { border-color: var(--accent); }
+.btn.active { border-color: var(--accent); color: var(--accent); background: #222d26; }
 .btn:disabled { opacity: .5; cursor: wait; }
+.tabs { display: flex; gap: 6px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>Guest Chat Live - endpoint settings</h1>
+  <div class="row" style="margin-top:0">
+    <h1>Guest Chat Live - endpoint settings</h1>
+    <span style="flex:1"></span>
+    <a class="stats" href="/">Back to chat</a>
+  </div>
   <div class="row">
     <span class="stats" id="stats"></span>
     <span class="stats" id="sweep-note"></span>
+    <span class="stats" id="agent-note"></span>
+  </div>
+  <div class="row">
+    <div class="tabs" id="filters">
+      <button class="btn active" data-filter="all">All</button>
+      <button class="btn" data-filter="live">Verified live</button>
+      <button class="btn" data-filter="untested">Untested</button>
+      <button class="btn" data-filter="failed">Failed</button>
+    </div>
     <span style="flex:1"></span>
     <button class="btn" id="probe">Probe now</button>
     <button class="btn" id="sweep">Sweep untested</button>
@@ -36,30 +51,53 @@ td a { color: var(--text); }
     <button class="btn" id="refresh">Refresh</button>
   </div>
   <table>
-    <thead><tr><th>Endpoint</th><th>Host</th><th>Status</th><th>Last live</th><th>Latency</th><th>Fails</th></tr></thead>
+    <thead><tr><th>Endpoint</th><th>Host</th><th>Status</th><th>Last live</th><th>Latency</th><th>Context</th><th>Fails</th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
+let currentFilter = "all";
+
+document.querySelectorAll("#filters button").forEach((btn) => {
+  btn.onclick = () => {
+    currentFilter = btn.dataset.filter;
+    document.querySelectorAll("#filters button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    load();
+  };
+});
+
 async function load() {
   const [ep, pool] = await Promise.all([
-    fetch("/api/endpoints").then(r => r.json()),
+    fetch(`/api/endpoints?filter=${currentFilter}`).then(r => r.json()),
     fetch("/api/pool").then(r => r.json())
   ]);
-  $("stats").textContent = `${pool.total} endpoints / ${pool.healthy} ready`;
+  $("stats").textContent = `${pool.verified_live || 0} verified live / ${pool.healthy} ready / ${pool.total} total`;
   const rows = $("rows");
   rows.textContent = "";
   for (const e of ep.endpoints) {
     const tr = document.createElement("tr");
-    const cls = e.last_status === "ok" ? "ok" : e.last_status ? "bad" : "";
-    tr.innerHTML = `
-      <td>${e.name}</td>
-      <td><a href="${e.url}" target="_blank">${new URL(e.url).hostname}</a></td>
-      <td class="${cls}">${e.last_status || "untested"}</td>
-      <td>${e.last_live_at ? e.last_live_at.replace("T", " ").slice(0, 19) : "-"}</td>
-      <td>${e.latency ? e.latency + "s" : "-"}</td>
-      <td>${e.fail_count}${e.cooling ? " (cooling)" : ""}</td>`;
+    const tdName = document.createElement("td");
+    tdName.textContent = e.name;
+    const tdHost = document.createElement("td");
+    const a = document.createElement("a");
+    a.href = e.url; a.target = "_blank"; a.rel = "noopener";
+    try { a.textContent = new URL(e.url).hostname; } catch { a.textContent = e.url; }
+    tdHost.append(a);
+    const tdStatus = document.createElement("td");
+    tdStatus.className = e.verified_live ? "ok" : e.last_status ? "bad" : "";
+    tdStatus.textContent = e.verified_live ? "verified_live" : (e.last_status || "untested");
+    if (e.probe_sample) tdStatus.title = e.probe_sample;
+    const tdLive = document.createElement("td");
+    tdLive.textContent = e.last_live_at ? e.last_live_at.replace("T", " ").slice(0, 19) : "-";
+    const tdLat = document.createElement("td");
+    tdLat.textContent = e.latency ? e.latency + "s" : "-";
+    const tdCtx = document.createElement("td");
+    tdCtx.textContent = e.context_chars ? `${e.context_chars} ch` : (e.composer_limit ? `cap ${e.composer_limit}` : "-");
+    const tdFails = document.createElement("td");
+    tdFails.textContent = `${e.fail_count}${e.cooling ? " (cooling)" : ""}`;
+    tr.append(tdName, tdHost, tdStatus, tdLive, tdLat, tdCtx, tdFails);
     rows.append(tr);
   }
 }
@@ -116,14 +154,15 @@ $("agent").onclick = async (e) => {
 async function pollAgent() {
   const s = await fetch("/api/agent/status").then(r => r.json());
   $("agent").textContent = s.running ? "Agent: stop" : "Agent: start";
-  if (s.cycles) {
-    $("sweep-note").textContent += (s.running ? " | agent cycle " + s.cycles + " running" : " | agent: " + s.cycles + " cycles, " + s.found_total + " found");
-  }
+  $("agent-note").textContent = s.running
+    ? `Agent running (${s.cycles} cycles, ${s.found_total} found, ${s.verified_live_total || 0} live)`
+    : (s.cycles ? `Agent idle (${s.cycles} cycles, ${s.found_total} found, ${s.verified_live_total || 0} live)` : "");
 }
 
 load();
 pollSweep();
 pollAgent();
+setInterval(() => { pollSweep(); pollAgent(); }, 10000);
 </script>
 </body>
 </html>

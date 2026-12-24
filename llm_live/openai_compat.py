@@ -2,6 +2,7 @@
 
 import time
 import uuid
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -9,7 +10,20 @@ from pydantic import BaseModel, Field
 
 class Message(BaseModel):
     role: str
-    content: str = ""
+    content: Any = ""
+
+    def text(self) -> str:
+        if isinstance(self.content, str):
+            return self.content
+        if isinstance(self.content, list):
+            parts = []
+            for item in self.content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text", "")))
+                elif isinstance(item, str):
+                    parts.append(item)
+            return "\n".join(parts)
+        return str(self.content or "")
 
 
 class CompletionRequest(BaseModel):
@@ -21,13 +35,15 @@ class CompletionRequest(BaseModel):
 
 def transcript(messages) -> str:
     """Render the conversation as one prompt the guest chats can answer."""
-    turns = [m for m in messages if m.content.strip()]
+    turns = [(m.role, m.text().strip()) for m in messages if m.text().strip()]
     if len(turns) == 1:
-        return turns[0].content.strip()
+        return turns[0][1]
     lines = []
-    for m in turns:
-        label = "User" if m.role == "user" else "Assistant"
-        lines.append(f"{label}: {m.content.strip()}")
+    for role, text in turns:
+        label = {"system": "System", "user": "User", "assistant": "Assistant"}.get(
+            role, role.title()
+        )
+        lines.append(f"{label}: {text}")
     lines.append("Assistant:")
     return "\n".join(lines)
 

@@ -22,7 +22,7 @@ async function loadPool() {
   try {
     const res = await fetch("/api/pool");
     const data = await res.json();
-    $("pool").textContent = `${data.total} sites in pool, ${data.healthy} ready`;
+    $("pool").textContent = `${data.verified_live || 0} live / ${data.total} in pool`;
   } catch {
     $("pool").textContent = "pool loading";
   }

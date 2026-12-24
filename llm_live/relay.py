@@ -27,22 +27,41 @@ from guest_qa.sample import (
 )
 
 from .sites import CURATED, KNOWN_HOSTS
-from .classifier import HeuristicGate, get_gate
+from .hf_pool import canonicalize_url
+from .classifier import (
+    PROBE_PROMPT,
+    clean_reply,
+    get_gate,
+    is_echo,
+    verify_probe_reply,
+)
 
 SEND_COOLDOWN = 3.0
-OPEN_TIMEOUT = 25000.0
-REPLY_TIMEOUT = 75.0
-ATTEMPT_CAP = 16
+OPEN_TIMEOUT = 20000.0
+REPLY_TIMEOUT = 65.0
+PROBE_TIMEOUT = 35.0
+ATTEMPT_CAP = 12
 TOTAL_BUDGET = 240.0
 COOLDOWN = 1800.0
+FANOUT_CONCURRENCY = 6
 
 COMPOSER = (
     "textarea, [role=textbox], [contenteditable=true]"
 )
+ASSISTANT_ANSWERS = (
+    '[data-testid="bot"], [data-message-author-role="assistant"], '
+    'model-response, message-content, .message.bot, .assistant-message, '
+    '[class*="assistant-message"], [class*="bot-message"]'
+)
 ANSWERS = (
     ".prose, .markdown, main p, main [role=article], main .markdown, "
-    "main [class*=message], article p, article, [role=log], "
-    "[data-testid=bot], [class*=response], [class*=assistant]"
+    "article p, article, [class*=response], [class*=assistant]"
+)
+EXCLUDE_ANCESTORS = (
+    "button,nav,aside,header,footer,textarea,[contenteditable=true],"
+    "[role=textbox],[role=menu],[role=dialog],[role=alert],[aria-hidden=true],[inert],"
+    '[data-testid="user"],[data-message-author-role="user"],.message.user,'
+    '.user-message,[class*="user-msg"],[class*="human-message"]'
 )
 
 NOT_ANSWER = re.compile(
@@ -61,6 +80,24 @@ SERVICE_ERROR = re.compile(
 
 def now():
     return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def health_key(url: str) -> str:
+    """Stable per-endpoint key so multi-app domains do not collide."""
+    canon = canonicalize_url(url) or url
+    parts = urlsplit(canon)
+    host = parts.netloc.lower()
+    path = (parts.path or "/").rstrip("/")
+    if path and host in {
+        "huggingface.co",
+        "github.io",
+        "vercel.app",
+        "streamlit.app",
+        "onrender.com",
+        "netlify.app",
+    }:
+        return f"{host}{path}"
+    return host
 
 
 @dataclass
@@ -82,6 +119,7 @@ class ChatSession:
         self.last_used = time.monotonic()
         self.turn = 0
         self.last_send = 0.0
+        self._lock = asyncio.Lock()
 
     async def open(self):
         self.run_root.mkdir(parents=True, exist_ok=True)
@@ -147,12 +185,14 @@ class ChatSession:
         return box
 
     async def blocks(self):
-        return await self.page.locator(ANSWERS).evaluate_all(
-            """nodes => nodes.filter(n=>n.getClientRects().length &&
-            n.checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
-            !n.closest('button,nav,aside,header,footer,textarea,[contenteditable=true],[role=textbox],[role=menu],[role=dialog],[role=alert],[aria-hidden=true],[inert]'))
+        js = f"""nodes => nodes.filter(n=>n.getClientRects().length &&
+            n.checkVisibility({{opacityProperty:true,visibilityProperty:true}}) &&
+            !n.closest({json.dumps(EXCLUDE_ANCESTORS)}))
             .map(n=>n.innerText.trim()).filter(Boolean)"""
-        )
+        dedicated = await self.page.locator(ASSISTANT_ANSWERS).evaluate_all(js)
+        if dedicated:
+            return dedicated
+        return await self.page.locator(ANSWERS).evaluate_all(js)
 
     async def composer_limit(self):
         """Static per-message cap from the DOM, if the composer exposes one."""
@@ -169,38 +209,66 @@ class ChatSession:
         except BrowserError:
             return None
 
-    async def send(self, message: str) -> dict:
-        waited = time.monotonic() - self.last_send
-        if waited < SEND_COOLDOWN:
-            await asyncio.sleep(SEND_COOLDOWN - waited)
-        self.last_send = time.monotonic()
-        self.turn += 1
-        folder = self.run_root / f"{datetime.now(UTC).strftime('%H%M%S')}-{self.turn:03d}"
-        folder.mkdir(parents=True, exist_ok=True)
-        meta = {"service": self.spec.name, "events": {}, "attempted": False}
+    async def _fallback_submit(self, box, message):
+        """If Enter did not clear the composer, click a visible Submit/Send button."""
+        await asyncio.sleep(0.45)
         try:
-            notice = await blocking_notice(self.page)
-            if notice:
-                raise RelayError(notice)
-            box = await self.composer()
-            if box is None:
-                raise RelayError("no_composer")
-            prior = set(await self.blocks())
-            await box.fill(message)
-            await self.page.screenshot(path=folder / "question.png")
-            await send_once(self.page, box, meta)
-            reply = await self.wait_for_reply(message, prior)
-            await self.page.screenshot(path=folder / "turn.png")
-            return {"reply": reply, "status": "ok", "at": now()}
-        except (BrowserError, BrowserTimeout) as exc:
-            detail = re.sub(r"https?://\S+", "[URL]", str(exc).splitlines()[0])[:200]
-            return {"status": "browser_error", "error": detail, "at": now()}
+            current = await box.evaluate("n => (n.value ?? n.innerText ?? '').trim()")
+        except BrowserError:
+            return
+        if not current or current.lower() != message.strip().lower():
+            return
+        btn = self.page.get_by_role(
+            "button",
+            name=re.compile(r"^(submit|send|ask|go|run|chat|arrow)", re.IGNORECASE),
+        ).locator("visible=true").first
+        try:
+            if await btn.count() == 1 and await btn.is_enabled():
+                await btn.click()
+        except BrowserError:
+            pass
 
-    async def wait_for_reply(self, message, prior):
+    async def send(
+        self, message: str, *, timeout: float = REPLY_TIMEOUT, screenshots: bool = True
+    ) -> dict:
+        async with self._lock:
+            waited = time.monotonic() - self.last_send
+            if waited < SEND_COOLDOWN:
+                await asyncio.sleep(SEND_COOLDOWN - waited)
+            self.last_send = time.monotonic()
+            self.turn += 1
+            folder = None
+            if screenshots:
+                folder = self.run_root / f"{datetime.now(UTC).strftime('%H%M%S')}-{self.turn:03d}"
+                folder.mkdir(parents=True, exist_ok=True)
+            meta = {"service": self.spec.name, "events": {}, "attempted": False}
+            try:
+                notice = await blocking_notice(self.page)
+                if notice:
+                    raise RelayError(notice)
+                box = await self.composer()
+                if box is None:
+                    raise RelayError("no_composer")
+                prior = set(await self.blocks())
+                await box.fill(message)
+                if folder:
+                    await self.page.screenshot(path=folder / "question.png")
+                await send_once(self.page, box, meta)
+                if meta.get("action") == "Enter":
+                    await self._fallback_submit(box, message)
+                reply = await self.wait_for_reply(message, prior, timeout=timeout)
+                if folder:
+                    await self.page.screenshot(path=folder / "turn.png")
+                return {"reply": reply, "status": "ok", "at": now()}
+            except (BrowserError, BrowserTimeout) as exc:
+                detail = re.sub(r"https?://\S+", "[URL]", str(exc).splitlines()[0])[:200]
+                return {"status": "browser_error", "error": detail, "at": now()}
+
+    async def wait_for_reply(self, message, prior, *, timeout: float = REPLY_TIMEOUT):
         started = time.monotonic()
         stable_since = None
         previous = None
-        while time.monotonic() - started < REPLY_TIMEOUT:
+        while time.monotonic() - started < timeout:
             await asyncio.sleep(0.4)
             text = await self.page.text_content("body", timeout=5000) or ""
             if AGE in text:
@@ -210,15 +278,19 @@ class ChatSession:
             notice = await blocking_notice(self.page)
             if notice:
                 raise RelayError(notice)
-            candidates = [
-                s
-                for s in await self.blocks()
-                if s not in prior and s.lower() != message.lower().strip()
-            ]
+            raw_blocks = await self.blocks()
+            candidates = []
+            for s in raw_blocks:
+                if s in prior:
+                    continue
+                cleaned = clean_reply(s, message)
+                if not cleaned or is_echo(cleaned, message):
+                    continue
+                candidates.append(cleaned)
             good = [s for s in candidates if not SERVICE_ERROR.search(s)]
             if candidates and not good:
                 raise RelayError("service_error")
-            candidate = max(good, key=len) if good else None
+            candidate = good[-1] if good else None
             if candidate != previous:
                 previous, stable_since = candidate, time.monotonic()
             if not candidate or time.monotonic() - stable_since < 1.5:
@@ -237,8 +309,8 @@ class ChatSession:
     async def close(self):
         if self.ctx:
             try:
-                await self.ctx.close()
-            except BrowserError:
+                await asyncio.wait_for(self.ctx.close(), timeout=5.0)
+            except Exception:
                 pass
         self.ctx = None
         self.page = None
@@ -260,20 +332,28 @@ class SitePool:
     def _load(self):
         if self.path.exists():
             data = json.loads(self.path.read_text())
-            self.specs = [
-                SiteSpec(s["name"], s["url"], s.get("quality", 50))
-                for s in data.get("specs", [])
-            ]
+            seen_urls = set()
+            for s in data.get("specs", []):
+                canon = canonicalize_url(s["url"])
+                if not canon or canon in seen_urls:
+                    continue
+                seen_urls.add(canon)
+                self.specs.append(SiteSpec(s["name"], canon, s.get("quality", 50)))
             self.health = data.get("health", {})
-        # Monotonic timestamps do not survive a restart; clamp stale cooldowns.
-        now_active = time.monotonic()
+        # Drop legacy monotonic cooldowns (< 1e9) and clamp future ones to epoch time.
+        now_epoch = time.time()
         for state in self.health.values():
-            if state.get("cooldown_until", 0) > now_active + COOLDOWN:
-                state["cooldown_until"] = now_active + COOLDOWN
+            cd = state.get("cooldown_until", 0)
+            if cd and (cd < 1_000_000_000 or cd > now_epoch + COOLDOWN):
+                state.pop("cooldown_until", None)
+        # Drop legacy shared huggingface.co poison entry if present
+        self.health.pop("huggingface.co", None)
         known_urls = {s.url for s in self.specs}
         for i, (name, url) in enumerate(CURATED):
-            if url not in known_urls:
-                self.specs.append(SiteSpec(name, url, quality=100 - i))
+            canon = canonicalize_url(url) or url
+            if canon not in known_urls:
+                known_urls.add(canon)
+                self.specs.append(SiteSpec(name, canon, quality=100 - i))
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -289,49 +369,78 @@ class SitePool:
         )
 
     def add(self, name: str, url: str, quality: int = 20):
-        if any(s.url == url for s in self.specs):
+        canon = canonicalize_url(url)
+        if not canon or any(s.url == canon for s in self.specs):
             return False
-        self.specs.append(SiteSpec(name, url, quality))
+        self.specs.append(SiteSpec(name, canon, quality))
         return True
 
     def ordered(self):
-        active = time.monotonic()
+        now_epoch = time.time()
         scored = []
         for spec in self.specs:
-            host = urlsplit(spec.url).netloc
+            host = health_key(spec.url)
             state = self.health.get(host, {})
-            if state.get("cooldown_until", 0) > active:
+            if state.get("cooldown_until", 0) > now_epoch:
                 continue
-            penalty = state.get("fail_count", 0) * 10
-            scored.append((-spec.quality + penalty, spec))
+            fails = state.get("fail_count", 0)
+            verified = bool(state.get("verified_live"))
+            latency = state.get("latency") or 30.0
+            successes = state.get("success_count", 0)
+            if verified and fails == 0:
+                key = (0, latency, -successes, -spec.quality)
+            elif verified and fails == 1:
+                key = (1, latency, -successes, -spec.quality)
+            elif fails == 0 and spec.quality >= 50:
+                key = (2, -spec.quality, 0, 0)
+            elif fails == 0:
+                key = (3, -spec.quality, 0, 0)
+            else:
+                key = (4, fails, -spec.quality, 0)
+            scored.append((key, spec))
         return [s for _, s in sorted(scored, key=lambda p: p[0])]
 
+    def verified_live(self):
+        now_epoch = time.time()
+        return [
+            s for s in self.ordered()
+            if self.health.get(health_key(s.url), {}).get("verified_live")
+            and self.health.get(health_key(s.url), {}).get("cooldown_until", 0) <= now_epoch
+        ]
+
     def record(self, url: str, ok: bool):
-        host = urlsplit(url).netloc
+        host = health_key(url)
         state = self.health.setdefault(host, {"fail_count": 0})
         if ok:
             state["fail_count"] = 0
+            state["success_count"] = state.get("success_count", 0) + 1
             state.pop("cooldown_until", None)
         else:
-            state["fail_count"] += 1
+            state["fail_count"] = state.get("fail_count", 0) + 1
             if state["fail_count"] >= 2:
-                state["cooldown_until"] = time.monotonic() + COOLDOWN
+                state["cooldown_until"] = time.time() + COOLDOWN
 
-    def mark_live(self, url: str, latency: float):
-        host = urlsplit(url).netloc
+    def mark_live(self, url: str, latency: float, *, verified: bool = False, sample: str = ""):
+        host = health_key(url)
         state = self.health.setdefault(host, {"fail_count": 0})
         state["last_live_at"] = now()
         state["last_status"] = "ok"
+        if verified:
+            state["verified_live"] = True
         if latency:
             state["latency"] = latency
+        if sample:
+            state["probe_sample"] = sample[:140]
 
     def mark_dead(self, url: str, status: str):
-        host = urlsplit(url).netloc
+        host = health_key(url)
         state = self.health.setdefault(host, {"fail_count": 0})
         state["last_status"] = status
+        if state.get("fail_count", 0) >= 3:
+            state["verified_live"] = False
 
     def mark_context(self, url: str, context_chars: int, composer_limit=None):
-        host = urlsplit(url).netloc
+        host = health_key(url)
         state = self.health.setdefault(host, {"fail_count": 0})
         state["context_chars"] = context_chars
         if composer_limit:
@@ -382,17 +491,18 @@ class RelayManager:
             attempt_started = time.monotonic()
             result = await self._try(spec, session_id, message)
             latency = round(time.monotonic() - attempt_started, 1)
+            reply = clean_reply(result.get("reply", ""), message)
+            passed = result["status"] == "ok" and await self.gate.acheck(reply, message)
+            status = "ok" if passed else (
+                "gate_rejected" if result["status"] == "ok" else result["status"]
+            )
             attempts.append(
-                {"site": spec.name, "url": spec.url, "status": result["status"],
+                {"site": spec.name, "url": spec.url, "status": status,
                  "seconds": latency}
             )
-            reply = " ".join(result.get("reply", "").splitlines())
-            echo = message.lower().strip()
-            if reply.lower().startswith(echo):
-                reply = reply[len(echo):].lstrip(" .:;")
-            if result["status"] == "ok" and self.gate.check(reply, message):
+            if passed:
                 self.pool.record(spec.url, True)
-                self.pool.mark_live(spec.url, latency)
+                self.pool.mark_live(spec.url, latency, verified=True)
                 self.pool.save()
                 return {
                     "status": "ok",
@@ -402,39 +512,46 @@ class RelayManager:
                     "at": now(),
                 }
             self.pool.record(spec.url, False)
-            self.pool.mark_dead(spec.url, result["status"])
+            self.pool.mark_dead(spec.url, status)
         self.pool.save()
         return {"status": "all_failed", "attempts": attempts, "at": now()}
 
     async def chat_fanout(self, session_id: str, message: str, size: int = 10):
         """Ask several endpoints the same question; return the best answer."""
-        candidates = self.pool.ordered()[: max(size, 4)]
+        candidates = self.pool.ordered()[: max(size, 1)]
         started = time.monotonic()
+        sem = asyncio.Semaphore(FANOUT_CONCURRENCY)
+
+        async def run_one(spec):
+            async with sem:
+                t0 = time.monotonic()
+                res = await self._try(spec, f"{session_id}-f", message)
+                return res, round(time.monotonic() - t0, 1)
+
         results = await asyncio.gather(
-            *(self._try(spec, session_id, message) for spec in candidates),
+            *(run_one(spec) for spec in candidates),
             return_exceptions=True,
         )
         attempts, answers = [], []
         for spec, result in zip(candidates, results):
             if isinstance(result, Exception):
-                status, reply = f"crash_{type(result).__name__}", ""
+                status, reply, latency = f"crash_{type(result).__name__}", "", 0.0
             else:
-                status, reply = result["status"], result.get("reply", "")
-            if status == "ok" and self.gate.check(reply, message):
-                echo = message.lower().strip()
-                if reply.lower().startswith(echo):
-                    reply = reply[len(echo):].lstrip(" .:;")
+                res, latency = result
+                status, reply = res["status"], clean_reply(res.get("reply", ""), message)
+            if status == "ok" and await self.gate.acheck(reply, message):
                 answers.append({"site": spec.name, "reply": reply})
                 self.pool.record(spec.url, True)
-                self.pool.mark_live(spec.url, round(time.monotonic() - started, 1))
+                self.pool.mark_live(spec.url, latency, verified=True)
             else:
-                attempts.append({"site": spec.name, "status": status})
+                eff_status = "gate_rejected" if status == "ok" else status
+                attempts.append({"site": spec.name, "status": eff_status})
                 self.pool.record(spec.url, False)
-                self.pool.mark_dead(spec.url, status)
+                self.pool.mark_dead(spec.url, eff_status)
         self.pool.save()
         if not answers:
             return {"status": "all_failed", "attempts": attempts, "at": now()}
-        best = pick_best(answers, message, self.gate)
+        best = await pick_best_async(answers, message, self.gate)
         return {
             "status": "ok",
             "reply": best["reply"],
@@ -445,31 +562,65 @@ class RelayManager:
         }
 
     async def probe(self, spec):
-        """Cheap freshness probe: does this endpoint still return live text?"""
-        result = await self._try(spec, "prober", "Reply with the single word: ready")
-        ok = result["status"] == "ok" and self.gate.check(
-            result.get("reply", ""), "Reply with the single word: ready"
+        """Ground-truth freshness probe: must answer Paris + 42 cleanly."""
+        session = ChatSession(self.browser, spec, self.run_root)
+        t0 = time.monotonic()
+
+        async def _run():
+            await session.open()
+            static_limit = await session.composer_limit()
+            result = await session.send(
+                PROBE_PROMPT, timeout=PROBE_TIMEOUT, screenshots=False
+            )
+            return static_limit, result
+
+        try:
+            static_limit, result = await asyncio.wait_for(_run(), timeout=55.0)
+        except RelayError as exc:
+            self.pool.record(spec.url, False)
+            self.pool.mark_dead(spec.url, str(exc))
+            return False
+        except asyncio.TimeoutError:
+            self.pool.record(spec.url, False)
+            self.pool.mark_dead(spec.url, "probe_timeout")
+            return False
+        except (BrowserError, BrowserTimeout):
+            self.pool.record(spec.url, False)
+            self.pool.mark_dead(spec.url, "browser_error")
+            return False
+        finally:
+            await session.close()
+        latency = round(time.monotonic() - t0, 1)
+        reply = clean_reply(result.get("reply", ""), PROBE_PROMPT)
+        ok = (
+            result["status"] == "ok"
+            and verify_probe_reply(reply)
+            and await self.gate.acheck(reply, PROBE_PROMPT)
         )
         if ok:
             self.pool.record(spec.url, True)
-            self.pool.mark_live(spec.url, 0.0)
+            self.pool.mark_live(spec.url, latency, verified=True, sample=reply)
+            if static_limit:
+                self.pool.mark_context(spec.url, 0, static_limit)
         else:
+            status = "probe_mismatch" if result["status"] == "ok" else result["status"]
             self.pool.record(spec.url, False)
-            self.pool.mark_dead(spec.url, result["status"])
+            self.pool.mark_dead(spec.url, status)
         return ok
 
     async def sweep(self, count: int = 200, concurrency: int = 8, progress=None):
         """Bulk pre-verify seeds: HTTP check first, browser probe for passers."""
         candidates = []
         seen = set()
-        for spec in self.pool.specs:
-            host = urlsplit(spec.url).netloc
-            if host in seen:
+        ranked_specs = sorted(self.pool.specs, key=lambda s: -s.quality)
+        for spec in ranked_specs:
+            hk = health_key(spec.url)
+            if hk in seen:
                 continue
-            state = self.pool.health.get(host, {})
-            if state.get("last_live_at") or state.get("fail_count", 0) >= 2:
+            state = self.pool.health.get(hk, {})
+            if state.get("verified_live") or state.get("fail_count", 0) >= 2:
                 continue
-            seen.add(host)
+            seen.add(hk)
             candidates.append(spec)
             if len(candidates) >= count:
                 break
@@ -509,6 +660,8 @@ class RelayManager:
             await coro
             done += 1
             stats["checked"] = done
+            if done % 20 == 0:
+                self.pool.save()
             if progress:
                 progress(stats)
         self.pool.save()
@@ -562,13 +715,20 @@ class RelayManager:
             self.sessions[key] = session
         session.last_used = time.monotonic()
         try:
-            if fresh or session.page is None:
-                await session.open()
-            return await session.send(message)
+            async def _run():
+                if fresh or session.page is None:
+                    await session.open()
+                return await session.send(message)
+
+            return await asyncio.wait_for(_run(), timeout=85.0)
         except RelayError as exc:
             await session.close()
             self.sessions.pop(key, None)
             return {"status": str(exc), "at": now()}
+        except asyncio.TimeoutError:
+            await session.close()
+            self.sessions.pop(key, None)
+            return {"status": "hard_timeout", "at": now()}
         except (BrowserError, BrowserTimeout) as exc:
             await session.close()
             self.sessions.pop(key, None)
@@ -604,6 +764,26 @@ def pick_best(answers, message, gate):
     if hasattr(gate, "rank") and gate.available:
         shortlist = [a["reply"] for a in top[:12]]
         pick = gate.rank(message, shortlist)
+        if pick is not None:
+            return top[pick]
+    return top[0]
+
+
+async def pick_best_async(answers, message, gate):
+    """Async consensus + local LLM ranking across up to 12 answers."""
+    for answer in answers:
+        answer["support"] = sum(
+            1
+            for other in answers
+            if other is not answer
+            and difflib.SequenceMatcher(
+                None, answer["reply"].lower(), other["reply"].lower()
+            ).ratio() > 0.55
+        )
+    top = sorted(answers, key=lambda a: (a["support"], len(a["reply"])), reverse=True)
+    if hasattr(gate, "arank") and gate.available and len(top) >= 2:
+        shortlist = [a["reply"] for a in top[:12]]
+        pick = await gate.arank(message, shortlist)
         if pick is not None:
             return top[pick]
     return top[0]

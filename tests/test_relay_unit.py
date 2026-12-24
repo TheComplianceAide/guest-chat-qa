@@ -1,0 +1,92 @@
+"""Unit tests for the live relay classifier, pool routing, and OpenAI compat."""
+
+import time
+from pathlib import Path
+
+from llm_live.classifier import (
+    PROBE_PROMPT,
+    clean_reply,
+    is_echo,
+    looks_real,
+    verify_probe_reply,
+)
+from llm_live.hf_pool import canonicalize_url
+from llm_live.openai_compat import Message, transcript
+from llm_live.relay import SitePool, health_key
+
+
+def test_echo_and_gate_rejection():
+    prompt = "Propose 3 web search queries to find free no-signup AI chatbot websites."
+    assert is_echo(prompt, prompt)
+    assert is_echo(prompt[:35], prompt)
+    assert not looks_real(prompt[:35], prompt)
+    assert not looks_real(
+        "Paste your OpenUncensored API key above first. Get one at https://openuncensored.com/credits.",
+        "hello",
+    )
+    assert not looks_real("(no reply)", "hello")
+    assert not looks_real(
+        "Highlight Llms Full Txt 9 more results from 9 other publishers Generate Answer",
+        prompt,
+    )
+    assert looks_real(
+        "The capital of France is Paris, and 17 plus 25 equals 42.",
+        PROBE_PROMPT,
+    )
+
+
+def test_probe_verification_and_chrome_cleaning():
+    raw = (
+        "Thought this through and checked Proton knowledge\n\n"
+        "The capital of France is Paris and 17 + 25 = 42.\n\n"
+        "Conversation encrypted"
+    )
+    cleaned = clean_reply(raw, PROBE_PROMPT)
+    assert "Thought this through" not in cleaned
+    assert "Conversation encrypted" not in cleaned
+    assert verify_probe_reply(raw)
+    assert not verify_probe_reply("Sure! Here is a search result about France.")
+
+
+def test_hf_canonicalize_and_health_keys():
+    url = "https://huggingface.co/spaces/ysharma/Chat_with_Meta_llama3_8b"
+    canon = canonicalize_url(url)
+    assert canon == "https://ysharma-chat-with-meta-llama3-8b.hf.space"
+    assert canonicalize_url("/go/v1/redirect") == ""
+    assert health_key("https://a.hf.space") != health_key("https://b.hf.space")
+    assert health_key("https://huggingface.co/spaces/a/b") != health_key(
+        "https://huggingface.co/spaces/c/d"
+    )
+
+
+def test_pool_prioritizes_verified_live(tmp_path: Path):
+    pool = SitePool(tmp_path / "pool.json")
+    pool.add("Fast Open Space", "https://fast-open.hf.space", quality=10)
+    pool.add("Slow Open Space", "https://slow-open.hf.space", quality=10)
+    pool.record("https://fast-open.hf.space", True)
+    pool.mark_live("https://fast-open.hf.space", 6.2, verified=True)
+    pool.record("https://slow-open.hf.space", True)
+    pool.mark_live("https://slow-open.hf.space", 18.5, verified=True)
+
+    ordered = pool.ordered()
+    assert ordered[0].url == "https://fast-open.hf.space/"
+    assert ordered[1].url == "https://slow-open.hf.space/"
+    assert len(pool.verified_live()) == 2
+
+    # Cooldown uses epoch time and survives save/reload
+    pool.record("https://slow-open.hf.space", False)
+    pool.record("https://slow-open.hf.space", False)
+    pool.save()
+    reloaded = SitePool(tmp_path / "pool.json")
+    assert reloaded.health[health_key("https://slow-open.hf.space")]["cooldown_until"] > time.time()
+    assert all(s.url != "https://slow-open.hf.space/" for s in reloaded.ordered())
+
+
+def test_openai_list_content_transcript():
+    msgs = [
+        Message(role="system", content="Be concise."),
+        Message(role="user", content=[{"type": "text", "text": "What is 2+2?"}]),
+    ]
+    t = transcript(msgs)
+    assert "Be concise." in t
+    assert "What is 2+2?" in t

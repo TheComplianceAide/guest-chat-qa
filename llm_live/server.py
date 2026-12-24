@@ -19,8 +19,8 @@ from database import Database
 from detector import Detector
 from searcher import Searcher
 
-from .hf_pool import fetch_spaces
-from .relay import RelayManager
+from .hf_pool import canonicalize_url, fetch_spaces
+from .relay import RelayManager, health_key
 from .agent import AgentEngine
 from .openai_compat import (
     CompletionRequest,
@@ -38,7 +38,7 @@ DISCOVER_URL_LIMIT = 8
 app = FastAPI(title="Guest Chat Live")
 relay = RelayManager(RUNS, POOL)
 agent = AgentEngine(
-    "http://127.0.0.1:8618", Path("llm_live/agent_log.jsonl"), pool=relay.pool
+    "http://127.0.0.1:8618", Path("llm_live/agent_log.jsonl"), relay=relay, pool=relay.pool
 )
 _discover_lock = asyncio.Lock()
 _pool_task = None
@@ -62,15 +62,16 @@ async def build_pool():
     if csv_path.exists():
         with csv_path.open(encoding="utf-8-sig") as handle:
             for row in csv.DictReader(handle):
-                url = (row.get("official_url") or "").strip()
+                url = canonicalize_url(row.get("official_url") or "")
                 name = (row.get("product") or url).strip()
-                if url.startswith("http"):
-                    relay.pool.add(name, url, quality=5)
+                if url:
+                    q = 15 if row.get("listing_type") == "Vendor listing" else 10
+                    relay.pool.add(name, url, quality=q)
     for name, url in await fetch_spaces():
-        relay.pool.add(name, url, quality=10)
+        relay.pool.add(name, url, quality=25)
     db = Database()
     for bot in db.get_all_chatbots()[:300]:
-        relay.pool.add(bot.name or bot.url, bot.url, quality=5)
+        relay.pool.add(bot.name or bot.url, bot.url, quality=15)
     if len(relay.pool.specs) != before:
         relay.pool.save()
 
@@ -103,6 +104,7 @@ def pool():
     return {
         "total": len(relay.pool.specs),
         "healthy": len(relay.pool.ordered()),
+        "verified_live": len(relay.pool.verified_live()),
     }
 
 
@@ -201,27 +203,52 @@ def sweep_status():
 
 
 @app.get("/api/endpoints")
-def endpoints():
+def endpoints(filter: str = "all"):
+    now_epoch = time.time()
     rows = []
     for spec in relay.pool.specs:
-        host = urlsplit(spec.url).netloc
-        state = relay.pool.health.get(host, {})
+        hk = health_key(spec.url)
+        state = relay.pool.health.get(hk, {})
+        verified = bool(state.get("verified_live"))
+        status = state.get("last_status")
+        cooling = state.get("cooldown_until", 0) > now_epoch
+        if filter == "live" and not verified:
+            continue
+        if filter == "untested" and status is not None:
+            continue
+        if filter == "failed" and (status is None or verified):
+            continue
         rows.append(
             {
                 "name": spec.name,
                 "url": spec.url,
                 "quality": spec.quality,
+                "verified_live": verified,
                 "last_live_at": state.get("last_live_at"),
-                "last_status": state.get("last_status"),
+                "last_status": status,
                 "latency": state.get("latency"),
                 "fail_count": state.get("fail_count", 0),
-                "cooling": state.get("cooldown_until", 0) > time.monotonic(),
+                "success_count": state.get("success_count", 0),
+                "cooling": cooling,
                 "context_chars": state.get("context_chars"),
                 "composer_limit": state.get("composer_limit"),
+                "probe_sample": state.get("probe_sample"),
             }
         )
-    rows.sort(key=lambda r: (r["cooling"], -r["quality"]))
-    return {"endpoints": rows[:200], "total": len(rows)}
+    rows.sort(
+        key=lambda r: (
+            not r["verified_live"],
+            r["cooling"],
+            r["latency"] if r["verified_live"] and r["latency"] else 999,
+            -r["quality"],
+        )
+    )
+    return {
+        "endpoints": rows[:250],
+        "total": len(relay.pool.specs),
+        "matched": len(rows),
+        "verified_live": len(relay.pool.verified_live()),
+    }
 
 
 async def probe_loop():
@@ -257,19 +284,20 @@ async def gardener():
     while True:
         cycle += 1
         try:
+            await relay.sweep_idle()
             # Heal: probe the least-recently-verified endpoints.
             candidates = [
                 s
                 for s in relay.pool.ordered()
-                if not relay.pool.health.get(urlsplit(s.url).netloc, {}).get(
-                    "last_live_at"
+                if not relay.pool.health.get(health_key(s.url), {}).get(
+                    "last_status"
                 )
             ]
             if not candidates:
                 oldest = sorted(
                     relay.pool.specs,
                     key=lambda s: relay.pool.health.get(
-                        urlsplit(s.url).netloc, {}
+                        health_key(s.url), {}
                     ).get("last_live_at", ""),
                 )
                 candidates = oldest
@@ -284,7 +312,7 @@ async def gardener():
             before = len(relay.pool.specs)
             relay.pool.specs = [
                 s for s in relay.pool.specs
-                if relay.pool.health.get(urlsplit(s.url).netloc, {}).get(
+                if relay.pool.health.get(health_key(s.url), {}).get(
                     "fail_count", 0
                 ) < PRUNE_FAILS
                 or s.quality >= 50
@@ -303,7 +331,7 @@ async def gardener():
             if cycle % HF_EVERY == 0:
                 try:
                     for name, url in await fetch_spaces():
-                        relay.pool.add(name, url, quality=10)
+                        relay.pool.add(name, url, quality=25)
                     relay.pool.save()
                 except Exception:
                     pass
@@ -375,12 +403,25 @@ async def v1_chat(request: CompletionRequest):
     prompt = transcript(request.messages)
     if not prompt:
         raise HTTPException(400, "messages must not be empty")
-    session_id = "api-" + request.model
+    session_id = "api-" + uuid.uuid4().hex[:10]
     started = time.monotonic()
-    if request.model == "guest-fanout":
-        result = await relay.chat_fanout(session_id, prompt, size=request.fanout)
-    else:
-        result = await relay.chat_auto(session_id, prompt)
+    try:
+        if request.model == "guest-fanout" or request.model.startswith("guest-fanout-"):
+            size = request.fanout
+            if request.model.startswith("guest-fanout-"):
+                try:
+                    size = max(1, min(50, int(request.model.split("-")[-1])))
+                except ValueError:
+                    pass
+            result = await relay.chat_fanout(session_id, prompt, size=size)
+        else:
+            result = await relay.chat_auto(session_id, prompt)
+    finally:
+        # Clean up ephemeral stateless API browser contexts immediately
+        for key in [k for k in list(relay.sessions) if k[0].startswith(session_id)]:
+            sess = relay.sessions.pop(key, None)
+            if sess:
+                await sess.close()
     seconds = round(time.monotonic() - started, 1)
     if result.get("status") != "ok":
         raise HTTPException(502, detail={"status": result.get("status"),
