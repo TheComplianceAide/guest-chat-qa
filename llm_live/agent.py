@@ -1,6 +1,7 @@
 """Self-seeding agent: the relay's own LLM endpoint drives continuous discovery."""
 
 import asyncio
+import difflib
 import json
 import random
 import re
@@ -16,17 +17,67 @@ from database import Chatbot
 from searcher import Searcher
 from url_filter import URLFilter
 
+from .api_backends import discover_free_api_endpoints
 from .hf_pool import canonicalize_url, fetch_spaces
 from .relay import SiteSpec, spec_key
 
-EXTRA_SEEDS_QUERIES = [
-    '"free AI chat" "no sign up" -blog -review -top -best',
-    '"chat with" "llama" OR "qwen" OR "mistral" online free demo -github -article',
-    'site:hf.space "chat" OR "chatbot" "ask anything"',
-    '"try it now" "AI chatbot" free -pricing -blog -tutorial',
-    '"anonymous AI chat" free online -review -reddit',
-    'site:*.streamlit.app "chatbot" OR "AI assistant"',
+DISCOVERY_ANGLES = [
+    "free no-login consumer AI web chat sites and playgrounds",
+    "hosted Gradio, Streamlit, Chainlit, or Vercel open-source LLM chat demos",
+    "specific open-weight model online chat demos (Qwen, DeepSeek, Llama, Gemma, Mistral, GLM, Nemotron, Olmo)",
+    "privacy-first, anonymous, zero-registration AI chat frontends",
+    "academic, research lab, or developer AI model playgrounds open to guests",
+    "international and multilingual free AI web chat portals",
 ]
+
+EXTRA_SEEDS_QUERIES = [
+    "free AI chat online",
+    "anonymous AI chatbot",
+    "chat with Qwen online",
+    "chat with DeepSeek free",
+    "chat with Llama online",
+    "chat with Gemma online",
+    "chat with Mistral free",
+    "site:streamlit.app AI chatbot",
+    "site:vercel.app AI chat",
+    "site:hf.space LLM chat",
+    "site:netlify.app AI chat",
+    "site:pages.dev AI chat",
+    "open source LLM playground",
+    "try AI assistant online",
+    "no login AI chat",
+    "free LLM chat demo",
+    "webgpu LLM chat online",
+    "free GPT chat online",
+    "AI search chat free",
+    "privacy AI chat guest",
+]
+
+_STOPWORDS = {"the", "a", "an", "to", "for", "with", "of", "in", "on", "and", "or", "no", "free"}
+
+
+def _query_tokens(q: str) -> set[str]:
+    toks = set(re.findall(r"[a-z0-9]+", q.lower()))
+    return toks - _STOPWORDS or toks
+
+
+def is_too_similar_query(candidate: str, history: list[str]) -> bool:
+    """Reject exact repeats or near-rephrases of recently searched queries."""
+    cand_low = " ".join(candidate.lower().split())
+    cand_toks = _query_tokens(cand_low)
+    if not cand_toks:
+        return True
+    for past in history:
+        past_low = " ".join(past.lower().split())
+        if cand_low == past_low:
+            return True
+        if difflib.SequenceMatcher(None, cand_low, past_low).ratio() > 0.66:
+            return True
+        past_toks = _query_tokens(past_low)
+        union = cand_toks | past_toks
+        if union and (len(cand_toks & past_toks) / len(union)) >= 0.62:
+            return True
+    return False
 
 
 class AgentEngine:
@@ -55,16 +106,26 @@ class AgentEngine:
         with self.log_path.open("a") as handle:
             handle.write(json.dumps({"at": datetime.now(UTC).isoformat(), **entry}) + "\n")
 
-    async def ask(self, prompt: str, *, model: str = "guest-auto", timeout: int = 120):
+    async def ask(
+        self,
+        prompt: str,
+        *,
+        model: str = "guest-auto",
+        temperature: float | None = None,
+        timeout: int = 120,
+    ):
         """One turn through the relay's own OpenAI-compatible endpoint."""
         try:
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            if temperature is not None:
+                payload["temperature"] = temperature
             async with aiohttp.ClientSession() as http:
                 async with http.post(
                     self.base_url,
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
+                    json=payload,
                     timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as res:
                     if res.status != 200:
@@ -76,34 +137,61 @@ class AgentEngine:
         except Exception as exc:
             return None, f"{type(exc).__name__}"
 
-    async def _propose_queries(self, known: list[str], cycle_num: int) -> list[str]:
-        fallback_pool = list(EXTRA_SEEDS_QUERIES) + list(SEARCH_QUERIES)
-        random.shuffle(fallback_pool)
+    async def _propose_queries(
+        self, known: list[str], recent_queries: list[str], cycle_num: int
+    ) -> list[str]:
+        angle = DISCOVERY_ANGLES[(cycle_num - 1) % len(DISCOVERY_ANGLES)]
+        avoid_block = "\n".join(f"- {q}" for q in recent_queries[:12]) or "- (none yet)"
         prompt = (
-            "Propose 3 web search queries to find free, no-signup AI chatbot "
-            "websites or open-source LLM web chat demos (not blogs or reviews). "
-            f"Already known: {', '.join(known[:6]) or 'ChatGPT, Gemini, Duck.ai'}. "
-            "Output EXACTLY 3 lines, each starting with 'QUERY: ' followed by "
-            "a short search query."
+            f"Focus angle for this round: {angle}.\n"
+            "Propose 3 SHORT (2 to 5 words each), distinct web search queries to find "
+            "live interactive AI chat web apps (not blogs/lists). Keep queries concise "
+            "so search engines return plenty of results.\n"
+            f"Already known sites: {', '.join(known[:6]) or 'ChatGPT, Gemini, Duck.ai'}.\n"
+            f"DO NOT repeat or rephrase any of these recent queries:\n{avoid_block}\n\n"
+            "Output EXACTLY 3 lines, each starting with 'QUERY: ' followed by the query."
         )
-        raw, via = await self.ask(prompt, model="guest-auto", timeout=120)
+        raw, via = await self.ask(
+            prompt, model="guest-fanout-3", temperature=0.9, timeout=120
+        )
+        if not raw:
+            raw, via = await self.ask(
+                prompt, model="guest-auto", temperature=0.9, timeout=120
+            )
         queries = []
+        seen_for_dedup = list(recent_queries[:30])
         for match in re.finditer(
             r"QUERY\s*:\s*(.+?)(?=\s+QUERY\s*:|\n|$)", raw or "", re.I
         ):
             q = match.group(1).strip().strip("\"'`-• ")
-            if 8 <= len(q) <= 110 and "http" not in q.lower() and len(q.split()) >= 2:
+            words = q.split()
+            if (
+                6 <= len(q) <= 65
+                and 2 <= len(words) <= 6
+                and "http" not in q.lower()
+                and not is_too_similar_query(q, seen_for_dedup)
+            ):
                 queries.append(q)
+                seen_for_dedup.append(q)
         used_brain = bool(queries)
         if len(queries) < 3:
+            fallback_pool = list(EXTRA_SEEDS_QUERIES) + list(SEARCH_QUERIES)
+            random.shuffle(fallback_pool)
             for fb in fallback_pool:
-                if fb not in queries:
+                if fb not in queries and not is_too_similar_query(fb, seen_for_dedup):
                     queries.append(fb)
+                    seen_for_dedup.append(fb)
                 if len(queries) >= 3:
                     break
+            # If even all fallbacks were used recently, allow fresh random pick
+            while len(queries) < 3 and fallback_pool:
+                pick = fallback_pool.pop()
+                if pick not in queries:
+                    queries.append(pick)
         self.log({
             "event": "queries",
             "cycle": cycle_num,
+            "angle": angle,
             "via": via,
             "used_brain": used_brain,
             "queries": queries[:3],
@@ -165,10 +253,26 @@ class AgentEngine:
                     self.pool.save()
             except Exception as exc:
                 self.log({"event": "hf_refresh_error", "error": str(exc)[:120]})
+            # Refresh free zero-key HTTP API catalogs every 3 cycles
+            if cycle_num % 3 == 1:
+                try:
+                    for item in await discover_free_api_endpoints():
+                        self.pool.add_api(
+                            item["name"],
+                            item["url"],
+                            item["model"],
+                            api_key=item.get("api_key", ""),
+                            api_key_env=item.get("api_key_env", ""),
+                            quality=item.get("quality", 135),
+                        )
+                    self.pool.save()
+                except Exception:
+                    pass
 
-        # Step 2: Ask the relay's own endpoint for fresh web search queries.
+        # Step 2: Ask the relay's own endpoint for diverse, non-repeating search queries.
         known = [s.name for s in (self.pool.verified_live()[:6] if self.pool else [])]
-        queries = await self._propose_queries(known, cycle_num)
+        recent_queries = [h.query for h in db.get_search_history(limit=35)]
+        queries = await self._propose_queries(known, recent_queries, cycle_num)
 
         # Step 3: Search & pre-filter with URLFilter (skips blogs/news/non-http).
         raw_results = []

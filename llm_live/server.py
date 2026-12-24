@@ -524,8 +524,9 @@ async def discover(request: DiscoverRequest):
         detector = Detector(db)
         found, checked = [], 0
         async with Crawler(headless=True) as crawler:
-            results = await searcher.search_for_chatbots(
-                max_results_per_query=10, skip_known=True
+            results = await searcher.search_for_chatbots_continuous(
+                max_new_urls=max(request.max_urls, 10),
+                round_num=int(time.time() // 3600) % 20 + 1,
             )
             for result in results[: request.max_urls]:
                 checked += 1

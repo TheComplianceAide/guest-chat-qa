@@ -177,3 +177,17 @@ def test_fanout_tool_call_validation_and_ranking():
     best = asyncio.run(pick_best_async(answers, "Create a.py", HeuristicGate()))
     assert best["tool_calls"] == good_tc
     assert best["site"] in ("B", "C")
+from llm_live.agent import is_too_similar_query
+
+
+def test_agent_query_similarity_dedup():
+    history = [
+        "free no-signup AI chatbot open source web demos",
+        "open source large language model web chat demos free no account",
+    ]
+    # Rephrased near-duplicate must be rejected
+    assert is_too_similar_query("free no-signup AI chatbot web demos open source", history)
+    assert is_too_similar_query("open-source large language model web chat demo free no signup", history)
+    # Truly distinct angle/short query must be accepted
+    assert not is_too_similar_query("site:streamlit.app chatbot", history)
+    assert not is_too_similar_query("chat with Gemma online", history)
