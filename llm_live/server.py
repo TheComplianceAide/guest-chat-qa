@@ -87,6 +87,9 @@ async def start_relay():
 async def stop_relay():
     if _pool_task:
         _pool_task.cancel()
+    agent.stop()
+    if agent.task:
+        agent.task.cancel()
     await relay.stop()
 
 
