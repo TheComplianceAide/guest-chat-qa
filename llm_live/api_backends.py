@@ -59,6 +59,13 @@ PUBLIC_API_CATALOGS = [
 
 STATIC_PUBLIC_APIS = [
     {
+        "name": "OpenAI Codex (codex-mini-latest)",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "model": "codex-mini-latest",
+        "api_key": "",
+        "quality": 195,
+    },
+    {
         "name": "Pollinations (openai-fast)",
         "url": "https://text.pollinations.ai/openai",
         "model": "openai-fast",

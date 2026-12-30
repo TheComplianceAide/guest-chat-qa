@@ -19,7 +19,7 @@ from database import Database
 from detector import Detector
 from searcher import Searcher
 
-from .api_backends import discover_free_api_endpoints, save_custom_endpoint
+from .api_backends import call_api_endpoint, discover_free_api_endpoints, save_custom_endpoint, KEYED_FREE_TIERS, STATIC_PUBLIC_APIS
 from .github_pool import fetch_github_demos
 from .hf_pool import canonicalize_url, fetch_spaces
 from .relay import RelayManager, spec_key
@@ -546,15 +546,50 @@ async def discover(request: DiscoverRequest):
         return {"checked": checked, "found": found, "pool": len(relay.pool.specs)}
 
 
+def _direct_models() -> list[dict]:
+    """Models available as direct pass-through (static public + env-keyed)."""
+    models = []
+    import os
+    for item in STATIC_PUBLIC_APIS:
+        models.append({
+            "id": item["model"],
+            "object": "model",
+            "owned_by": item["name"].split()[0].lower(),
+        })
+    for label, env_var, url, model, _quality in KEYED_FREE_TIERS:
+        if os.environ.get(env_var, "").strip():
+            models.append({
+                "id": model,
+                "object": "model",
+                "owned_by": label.split()[0].lower(),
+            })
+    return models
+
+
+def _find_direct_backend(model_id: str):
+    """Look up a direct backend by model id. Returns (url, model, api_key, api_key_env) or None."""
+    import os
+    for item in STATIC_PUBLIC_APIS:
+        if item["model"] == model_id:
+            return item["url"], item["model"], item.get("api_key", ""), ""
+    for _label, env_var, url, model, _quality in KEYED_FREE_TIERS:
+        if model == model_id and os.environ.get(env_var, "").strip():
+            return url, model, "", env_var
+    return None
+
+
 @app.get("/v1/models")
 def v1_models():
-    return {
-        "object": "list",
-        "data": [
-            {"id": "guest-auto", "object": "model", "owned_by": "guest-relay"},
-            {"id": "guest-fanout", "object": "model", "owned_by": "guest-relay"},
-        ],
-    }
+    data = [
+        {"id": "guest-auto", "object": "model", "owned_by": "guest-relay"},
+        {"id": "guest-fanout", "object": "model", "owned_by": "guest-relay"},
+    ]
+    seen = {d["id"] for d in data}
+    for m in _direct_models():
+        if m["id"] not in seen:
+            data.append(m)
+            seen.add(m["id"])
+    return {"object": "list", "data": data}
 
 
 @app.post("/v1/chat/completions")
@@ -568,6 +603,48 @@ async def v1_chat(request: CompletionRequest):
     )
     session_id = "api-" + uuid.uuid4().hex[:10]
     started = time.monotonic()
+
+    # Direct pass-through for keyed backend models (e.g. codex-mini-latest, gpt-4o)
+    backend = _find_direct_backend(request.model)
+    if backend:
+        url, model, api_key, api_key_env = backend
+        result = await call_api_endpoint(
+            url, model, msgs,
+            api_key=api_key,
+            api_key_env=api_key_env,
+            tools=request.tools,
+            tool_choice=request.tool_choice,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+            timeout=120.0,
+        )
+        seconds = round(time.monotonic() - started, 1)
+        if result.get("status") != "ok":
+            raise HTTPException(502, detail={"status": result.get("status"),
+                                             "error": result.get("error", "")})
+        if request.stream:
+            async def gen():
+                tcs = result.get("tool_calls")
+                text = result.get("reply") or ""
+                yield sse(chunk_payload(request.model, "", role="assistant"))
+                if text:
+                    words = text.split(" ")
+                    for i in range(0, len(words), 3):
+                        chunk = " ".join(words[i : i + 3])
+                        if i + 3 < len(words):
+                            chunk += " "
+                        yield sse(chunk_payload(request.model, chunk))
+                if tcs:
+                    yield sse(chunk_payload(request.model, "", tool_calls=tcs))
+                    yield sse(chunk_payload(request.model, "", finish="tool_calls"))
+                else:
+                    yield sse(chunk_payload(request.model, "", finish="stop"))
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(gen(), media_type="text/event-stream")
+        site = result.get("model_used") or model
+        return completion_payload(request.model, result.get("reply", ""), seconds, site,
+                                 tool_calls=result.get("tool_calls"))
+
     try:
         if request.model == "guest-fanout" or request.model.startswith("guest-fanout-"):
             size = request.fanout
